@@ -3,11 +3,13 @@
 // While a shop sets up a rack it asks the item database "does this shop sell
 // item I of set S from section K under store rules R?". That names the rack's
 // section, whose clothes it holds (Jason's or Lucia's set) and the store, so the
-// plugin only has to listen. When clerk_shop.luau asks, it opens the game's own
+// plugin only has to listen. The other racks of the store come from the store's own
+// data file, read when the shop's scripts read it. When clerk_shop.luau asks, it opens the game's own
 // shop menu at the nearest rack with everything the shop sells in the list.
 // The rack event, the item tree layout and the nearby-people list layout come
 // from VISE's sources and notes (MIT, letilav0).
 #include "shop_list.hpp"
+#include "store_file.hpp"
 #include <vise.hpp>
 
 #define WIN32_LEAN_AND_MEAN
@@ -42,6 +44,8 @@ constexpr uint64_t item_db_rva = 0x0ABB8E50u;
 
 constexpr uint64_t make_rva = 0x04513E70u, source_rva = 0x03E8E090u, label_rva = 0x045077B0u, ungroup_rva = 0x0450A780u,
                    submit_rva = 0x04465310u, option_rva = 0x044FBFC0u, visit_rva = 0x044CAFC0u;
+// the scripts' data files: read a value, close, unload; and the engine's list of loaded files
+constexpr uint64_t data_get_rva = 0x03CD5240u, data_close_rva = 0x03CD4D80u, data_unload_rva = 0x03CD5070u, data_files_rva = 0x0AAD45A0u;
 // the game's prompt types: records of 0x150 bytes, u32 name first, from +8 the settings; the first is the button
 constexpr uint64_t types_rva = 0x0A9B3EB8u, type_count_rva = 0x0A9B3EC0u;
 constexpr uint32_t button_square = 0xE3BF959Bu; // INPUT_CONTEXT_X
@@ -49,6 +53,7 @@ constexpr uint8_t make_bytes[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54
 constexpr uint8_t source_bytes[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78};
 constexpr uint8_t option_bytes[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78};
 constexpr uint8_t visit_bytes[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78};
+constexpr uint8_t data_bytes[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78}; // all three
 constexpr uint8_t ungroup_bytes[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78};
 constexpr uint8_t label_bytes[] = {0x56, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00};
 constexpr uint8_t submit_bytes[] = {0x56, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00};
@@ -92,14 +97,19 @@ struct Mode { bool a = false, b = false, d = false, e = false; int32_t c = 0; };
 
 vise::Host g_host(nullptr);
 uint64_t g_base = 0u;
-vise_handle_t g_tick{}, g_sub{}, g_hooks[6]{};
+vise_handle_t g_tick{}, g_sub{}, g_hooks[9]{};
 MakeFn* o_make = nullptr;
-Handler *o_source = nullptr, *o_label = nullptr, *o_ungroup = nullptr, *o_option = nullptr, *o_visit = nullptr;
+Handler *o_source = nullptr, *o_label = nullptr, *o_ungroup = nullptr, *o_option = nullptr, *o_visit = nullptr,
+        *o_data_get = nullptr, *o_data_close = nullptr, *o_data_unload = nullptr;
 
 SRWLOCK g_lock = SRWLOCK_INIT; // racks and menu reads
 std::array<Rack, 128> g_racks{};
 std::size_t g_next_rack = 0u;
 Mode g_mode{};
+std::vector<clerk::StoreFile> g_files; // the rack lists of the stores loaded so far
+std::array<uint32_t, 512> g_files_done{}; // files looked at, with or without racks
+std::size_t g_files_next = 0u;
+std::atomic<uint32_t> g_last_file{0u};
 float g_spot[3]{}; // where our own prompt stands
 bool g_has_spot = false;
 uint32_t g_second_type = 0u; // the prompt type the shop gives the other character's line
@@ -116,7 +126,7 @@ uint64_t g_opened_ms = 0u, g_scan_ms = 0u, g_copy_ms = 0u;
 uint32_t g_title = 0u; // the label that shows our words while the menu is open
 bool g_told_menu = false;
 std::string g_last_state;
-std::array<uint32_t, 64> g_told_people{}, g_told_racks{}, g_told_clerks{}, g_told_types{};
+std::array<uint32_t, 64> g_told_people{}, g_told_racks{}, g_told_clerks{}, g_told_types{}, g_told_files{};
 uint64_t g_visit_seen = 0u;
 float g_visit_at[2]{};
 std::vector<Seen> g_seen;
@@ -335,6 +345,59 @@ void on_visit(GameCtx* c)
     o_visit(c);
 }
 
+// A script uses a data file: if it is a store's, keep its list of racks.
+void look_at_file(uint32_t id)
+{
+    if (id == 0u || id == 0xFFFFFFFFu || g_last_file.load(std::memory_order_relaxed) == id)
+        return;
+    {
+        Lock lock;
+        if (std::find(g_files_done.begin(), g_files_done.end(), id) != g_files_done.end()) {
+            g_last_file.store(id, std::memory_order_relaxed);
+            return;
+        }
+    }
+    const uint8_t* manager = nullptr;
+    clerk::StoreFile file{};
+    if (!copy_bytes(reinterpret_cast<const void*>(g_base + data_files_rva), &manager, sizeof(manager)))
+        return;
+    const auto result = clerk::read_store_file(manager, id, [](const void* from, void* to, std::size_t n) { return copy_bytes(from, to, n); }, file);
+    if (result == clerk::ReadResult::not_ready)
+        return; // next time
+    Lock lock;
+    g_files_done[g_files_next++ % g_files_done.size()] = id;
+    g_last_file.store(id, std::memory_order_relaxed);
+    if (result != clerk::ReadResult::ok)
+        return;
+    std::erase_if(g_files, [id](const clerk::StoreFile& f) { return f.id == id; });
+    g_files.push_back(std::move(file));
+}
+
+uint32_t file_of(GameCtx* c)
+{
+    uint64_t id = 0u;
+    return c && c->arg_count >= 1 && copy_bytes(c->args, &id, sizeof(id)) ? static_cast<uint32_t>(id) : 0u;
+}
+
+void on_data_get(GameCtx* c)
+{
+    const uint32_t id = file_of(c); // before the call: the arguments may be reused
+    o_data_get(c);
+    look_at_file(id);
+}
+
+void on_data_close(GameCtx* c)
+{
+    look_at_file(file_of(c)); // before it is gone
+    o_data_close(c);
+}
+
+void on_data_unload(GameCtx* c)
+{
+    look_at_file(file_of(c));
+    o_data_unload(c);
+}
+
 void on_ungroup(GameCtx* c)
 {
     uint64_t group = 0u;
@@ -504,7 +567,8 @@ uint8_t* item_db() noexcept
 struct Store {
     uint32_t set, rules;
     std::array<uint32_t, 128> racks{}, left_out{}; // sections with a rack here, and without
-    std::size_t rack_count = 0u, left_count = 0u;
+    std::array<uint32_t, 128> codes{};             // the sections in the store's own file
+    std::size_t rack_count = 0u, left_count = 0u, code_count = 0u, from_file = 0u;
 };
 
 bool holds(const std::array<uint32_t, 128>& list, std::size_t n, uint32_t v)
@@ -515,7 +579,13 @@ bool holds(const std::array<uint32_t, 128>& list, std::size_t n, uint32_t v)
 bool sells(void* user, uint32_t item, uint32_t section)
 {
     auto& s = *static_cast<Store*>(user);
-    const bool rack = holds(s.racks, s.rack_count, section);
+    bool rack = holds(s.racks, s.rack_count, section);
+    if (!rack && s.rack_count < s.racks.size() && !holds(s.left_out, s.left_count, section) &&
+        holds(s.codes, s.code_count, clerk::section_code(section))) {
+        s.racks[s.rack_count++] = section; // a rack the player has not been near
+        ++s.from_file;
+        rack = true;
+    }
     if (!rack && (holds(s.left_out, s.left_count, section) || s.left_count == s.left_out.size()))
         return false;
     uint64_t args[5]{item, s.set, s.rules, section, 0u}, result[4]{};
@@ -529,6 +599,37 @@ bool sells(void* user, uint32_t item, uint32_t section)
 
 // The same shop: a chain's shops may share their store rules but not their racks.
 bool same_place(const Seen& a, float x, float y) { return std::fabs(a.x - x) < 40.f && std::fabs(a.y - y) < 40.f; }
+
+// Notes what the racks in the store's own file sell to this character, seen or not.
+// Returns how many racks the file has (0 = no file for this store).
+std::size_t add_file_racks(const Rack& here, Store& store)
+{
+    std::vector<clerk::KnownRack> known;
+    for (const Seen& k : g_seen)
+        if (same_place(k, here.x, here.y))
+            known.push_back({k.section, k.x, k.y});
+    const uint32_t not_theirs = here.set == set_jason ? clerk::for_women : clerk::for_men;
+    std::size_t racks = 0u, others = 0u;
+    uint32_t id = 0u, kind = 0u;
+    {
+        Lock lock;
+        const auto* file = clerk::find_store(g_files, {here.section, here.x, here.y}, known);
+        if (!file)
+            return 0u;
+        id = file->id;
+        kind = file->kind;
+        racks = file->racks.size();
+        for (const auto& p : file->racks) {
+            if (p.gender == not_theirs)
+                ++others;
+            else if (store.code_count < store.codes.size() && !holds(store.codes, store.code_count, p.code))
+                store.codes[store.code_count++] = p.code;
+        }
+    }
+    say(VISE_LOG_INFO, "clerk_shop: the store's own list (%08X, %08X) has %u racks, %u for the other character only; %u sections for this one", id, kind,
+        static_cast<unsigned>(racks), static_cast<unsigned>(others), static_cast<unsigned>(store.code_count));
+    return racks;
+}
 
 // Remembers the shop's racks. The game sets a rack up only when the player is
 // near it, so what was seen before is kept, also for the next time (in a file).
@@ -828,6 +929,11 @@ void VISE_CALL on_open(void*, vise_str_view_t, vise_str_view_t payload)
         if (k.set == best.set && k.rules == best.rules && same_place(k, best.x, best.y) && store.rack_count < store.racks.size() &&
             !holds(store.racks, store.rack_count, k.section))
             store.racks[store.rack_count++] = k.section;
+    if (add_file_racks(best, store) == 0u) {
+        std::size_t files = 0u;
+        { Lock lock; files = g_files.size(); }
+        say(VISE_LOG_WARN, "clerk_shop: no rack list found for this store (%u stores read); only racks seen so far are used", static_cast<unsigned>(files));
+    }
     const Slow slow("gathering the items");
     clerk::SwapReport rep{};
     if (!guarded_open(best, store, &rep)) {
@@ -837,12 +943,17 @@ void VISE_CALL on_open(void*, vise_str_view_t, vise_str_view_t payload)
         say(VISE_LOG_INFO, "clerk_shop: rack %08X of menu %08X: %s, %u items from %u of %u sections (%u its own)", best.section, best.set,
             words(rep.result), rep.items, rep.sections, rep.leaves, rep.own);
         std::string left;
-        for (std::size_t i = 0u; i < store.left_count && left.size() < 250u; ++i) {
+        for (std::size_t i = 0u; i < store.left_count; ++i) {
             char one[12];
             std::snprintf(one, sizeof(one), "%08X ", store.left_out[i]);
-            left += (i ? ", " : "") + std::string(one) + section_name(store.left_out[i]);
+            if (left.size() > 250u) { // a log line has an end
+                say(VISE_LOG_INFO, "clerk_shop: left out, no rack: %s", left.c_str());
+                left.clear();
+            }
+            left += (left.empty() ? "" : ", ") + std::string(one) + section_name(store.left_out[i]);
         }
-        say(VISE_LOG_INFO, "clerk_shop: %u sections have a rack here; left out, no rack: %s", static_cast<unsigned>(store.rack_count),
+        say(VISE_LOG_INFO, "clerk_shop: %u sections have a rack here, %u known only from the store's own list; left out, no rack: %s",
+            static_cast<unsigned>(store.rack_count), static_cast<unsigned>(store.from_file),
             left.empty() ? "none" : left.c_str());
     }
     {
@@ -910,6 +1021,19 @@ void VISE_CALL on_tick(void*, double)
     if (fresh.group != 0)
         say(VISE_LOG_INFO, "clerk_shop: rack %08X of menu %08X, store %08X, at %.1f %.1f %.1f", fresh.section, fresh.set, fresh.rules,
             fresh.x, fresh.y, fresh.z);
+
+    {
+        char line[200]{};
+        {
+            Lock lock;
+            for (const auto& f : g_files)
+                if (!line[0] && first_time(g_told_files, f.id))
+                    std::snprintf(line, sizeof(line), "clerk_shop: read a store's rack list: %08X, %08X, %u racks, the first at %.1f %.1f %.1f", f.id, f.kind,
+                                  static_cast<unsigned>(f.racks.size()), f.racks[0].x, f.racks[0].y, f.racks[0].z);
+        }
+        if (line[0])
+            say(VISE_LOG_INFO, "%s", line);
+    }
 
     // nothing else runs outside shops
     std::string json = "{\"racks\":0,\"clerk\":\"\"}";
@@ -999,7 +1123,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (submit_rva + sizeof(submit_bytes) > image.image_size ||
         std::memcmp(reinterpret_cast<const void*>(image.base_address + submit_rva), submit_bytes, sizeof(submit_bytes)) != 0)
         return VISE_ERR_NOT_FOUND; // another game build
-    if (const auto st = vise::fill_info(info, "clerk-shop", "0.6.1", "Clerk Shop contributors"); st != VISE_OK)
+    if (const auto st = vise::fill_info(info, "clerk-shop", "0.7.0", "Clerk Shop contributors"); st != VISE_OK)
         return st;
     g_base = image.base_address;
     g_host = api;
@@ -1017,8 +1141,14 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         g_host = vise::Host(nullptr);
         return st; // VISE takes back whatever was registered
     }
+    // without these the mod still works, with the racks the player has been near
+    vise_status_t lists = api.register_hook(data_get_rva, &on_data_get, &o_data_get, &g_hooks[6], data_bytes);
+    if (lists == VISE_OK) lists = api.register_hook(data_close_rva, &on_data_close, &o_data_close, &g_hooks[7], data_bytes);
+    if (lists == VISE_OK) lists = api.register_hook(data_unload_rva, &on_data_unload, &o_data_unload, &g_hooks[8], data_bytes);
+    if (lists != VISE_OK)
+        say(VISE_LOG_WARN, "clerk_shop: cannot read the stores' own rack lists (status %d)", static_cast<int>(lists));
     load_racks();
-    say(VISE_LOG_INFO, "clerk_shop 0.6.1 ready, %u racks remembered", static_cast<unsigned>(g_seen.size()));
+    say(VISE_LOG_INFO, "clerk_shop 0.7.0 ready, %u racks remembered", static_cast<unsigned>(g_seen.size()));
     return VISE_OK;
 }
 
