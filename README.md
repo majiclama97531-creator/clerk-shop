@@ -12,7 +12,7 @@ Normally you have to walk to every rack to see what a store has. With this mod y
 - Alone, you get one prompt: **ALL CLOTHING**
 - With both characters in the store, you get two, **Triangle** and **Square**: one for each character's clothes
 - The normal racks keep working as before
-- F7 opens the menu from anywhere in the store, in case the prompt does not show
+- The backslash key (`\`) opens the menu from anywhere in the store, in case the prompt does not show
 
 ## Requirements
 
@@ -23,17 +23,20 @@ Normally you have to walk to every rack to see what a store has. With this mod y
 ## Install
 
 1. Close the game.
-2. Download `Clerk-Shop-0.6.0.zip` from [Releases](../../releases).
-3. Extract it into the folder where VISE is installed, so the files land here:
+2. Download the zip for your runner from [Releases](../../releases):
+   - **larp-more-better**: `Clerk-Shop-0.6.1-larp-more-better.zip`
+   - **VODKA and others**: `Clerk-Shop-0.6.1.zip`
+3. Extract it into the runner's main folder. The files should land here (for larp-more-better, inside its `bin` folder):
    - `plugins/clerk_shop.asi`
    - `plugins/clerk_shop_racks.txt`
    - `scripts/clerk_shop.luau`
 4. Start the game and visit a clothing store.
 
+Both zips hold the same mod. Only the folder is different.
 ## Good to know
 
 - The game only loads a store's racks when you are near them. The first time you visit a store, the clerk's list can be short until you have walked past the racks once. After that the mod remembers them.
-- To use another key than F7, change `BACKUP_KEY` at the top of `scripts/clerk_shop.luau`.
+- To use another key than backslash, change `BACKUP_KEY` at the top of `scripts/clerk_shop.luau`.
 - When you update, keep your own `clerk_shop_racks.txt` so the stores you visited stay remembered.
 
 ## Uninstall
