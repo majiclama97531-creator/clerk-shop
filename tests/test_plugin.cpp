@@ -204,6 +204,12 @@ int main(int, char** argv)
     people[8] = {0xC6, 1852, 690, 4.6f, 0, false, false, true}; people.erase(2);  // not marked as staff, but stays put
     ticks(510); CHECK(state("clerk") == ""); for (int i = 0; i < 4; ++i) ticks(510);
     CHECK(state("clerk").substr(0, 2) == "08");
+    // 7b: somebody who stood there while the player walked up is the clerk at once; one who just stopped, or walks, is not
+    people[8].x = 1856; ticks(510); CHECK(state("clerk") == ""); for (int i = 0; i < 6; ++i) ticks(210); // six metres away: watched, no prompt
+    { auto& me = people[1]; const float was = me.x; me.x = was + 4; ticks(210); CHECK(state("clerk").substr(0, 2) == "08"); me.x = was; }
+    people[9] = {0xC7, 1851, 690, 4.6f, 1.4f, false, false, true}; ticks(210); CHECK(state("clerk") == ""); people[9].speed = 0; ticks(210); CHECK(state("clerk") == "");
+    for (int i = 0; i < 4; ++i) { people[9].x += i % 2 ? 0.8f : -0.8f; ticks(400); } CHECK(state("clerk") == ""); // keeps moving about
+    people.erase(9); people[8].x = 1852; ticks(210); CHECK(state("clerk") == ""); for (int i = 0; i < 6; ++i) ticks(210); CHECK(state("clerk").substr(0, 2) == "08");
     // 8: a shop with nothing for her: his line alone, greyed out (not here)
     call(UNGROUP, {g1}); ticks(510); CHECK(one(2, JASONS, false));
     // 9: the kind of store: clothing and shoes only, by what the game itself reports
@@ -211,7 +217,7 @@ int main(int, char** argv)
     for (uint32_t t : {0xC2286F01u, 0xB68E74BDu, 0x2D628655u, 0x5FEF989Bu, 0xDD94C23Eu, 0x12345678u}) { call(VISIT, {t, 0, 0}); ticks(510); CHECK(one(2, JASONS, false) && open_here()); }
     for (uint32_t t : {0x6DDC7642u, 0x3F50F40Fu}) { call(VISIT, {t, 0, 0}); ticks(510); CHECK(state("clerk") == "" && !open_here() && results.back() == "\"not here\""); }
     CHECK(said("store type 6DDC7642 (souvenir), no clerk here"));
-    for (auto& [id, q] : people) q.y += 40; const uint64_t g4 = rack(1850.2f, 730.1f, 4.6f, JASON, RULESJ, 0x1E2BAB94, {6}); ticks(510); CHECK(one(2, "JASON'S CLOTHING", false)); // the store next door
+    for (auto& [id, q] : people) q.y += 40; const uint64_t g4 = rack(1850.2f, 730.1f, 4.6f, JASON, RULESJ, 0x1E2BAB94, {6}); ticks(510); for (int i = 0; i < 6; ++i) ticks(210); CHECK(one(2, "JASON'S CLOTHING", false)); // the store next door
     call(UNGROUP, {g4}); for (auto& [id, q] : people) q.y -= 40; call(VISIT, {0xC2286F01u, 0, 0});
     { ticks(510); const auto n = state("racks"); const uint64_t g5 = rack(1850, 690, 4.6f, 0x77777777, RULES, 0x28ABCF3B, {2}); ticks(510); CHECK(state("racks") == "1" && n == "1"); // racks of other goods do not count
       played = 0; const uint32_t was = people[1].model; people[1].model = 0x9999; call(UNGROUP, {g2}); ticks(510); CHECK(state("racks") == "0" && state("clerk") == ""); ask("[1]"); CHECK(results.back() == "\"no rack\"");
