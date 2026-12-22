@@ -5,12 +5,12 @@
 -- Walk up to the clerk and press the button in the prompt. It looks like the
 -- shop's own prompts: "ALL CLOTHING" when you are alone; when both characters are
 -- in the shop, two lines: Triangle for Jason's clothes, Square for Lucia's.
--- F7 opens it from anywhere in the shop, in case the prompt fails.
+-- The backslash key opens it from anywhere in the shop, in case the prompt fails.
 
 local Prompt = require("prompt_helpers")
 
 -- Settings you can change while the game runs (save the file and it reloads).
-local BACKUP_KEY = "F7"
+local BACKUP_KEY = "BACKSLASH" -- F5 to F10 belong to the runners themselves
 
 local SAY: { [string]: string } = {
     ["no rack"] = "Clerk Shop: no racks with your clothes in reach. Step closer to the racks and try again.",

@@ -999,7 +999,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (submit_rva + sizeof(submit_bytes) > image.image_size ||
         std::memcmp(reinterpret_cast<const void*>(image.base_address + submit_rva), submit_bytes, sizeof(submit_bytes)) != 0)
         return VISE_ERR_NOT_FOUND; // another game build
-    if (const auto st = vise::fill_info(info, "clerk-shop", "0.6.0", "Clerk Shop contributors"); st != VISE_OK)
+    if (const auto st = vise::fill_info(info, "clerk-shop", "0.6.1", "Clerk Shop contributors"); st != VISE_OK)
         return st;
     g_base = image.base_address;
     g_host = api;
@@ -1018,7 +1018,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return st; // VISE takes back whatever was registered
     }
     load_racks();
-    say(VISE_LOG_INFO, "clerk_shop 0.6.0 ready, %u racks remembered", static_cast<unsigned>(g_seen.size()));
+    say(VISE_LOG_INFO, "clerk_shop 0.6.1 ready, %u racks remembered", static_cast<unsigned>(g_seen.size()));
     return VISE_OK;
 }
 
