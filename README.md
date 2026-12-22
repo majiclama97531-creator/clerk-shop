@@ -23,7 +23,7 @@ Normally you have to walk to every rack to see what a store has. With this mod y
 ## Install
 
 1. Close the game.
-2. Download `Clerk-Shop-0.6.1.zip` from [Releases](../../releases).
+2. Download `Clerk-Shop-0.7.0.zip` from [Releases](../../releases).
 3. Extract it into the folder where VISE is installed. For larp-more-better, that is the `bin` folder. The files should land here:
    - `plugins/clerk_shop.asi`
    - `plugins/clerk_shop_racks.txt`
@@ -32,7 +32,7 @@ Normally you have to walk to every rack to see what a store has. With this mod y
 
 ## Good to know
 
-- The game only loads a store's racks when you are near them. The first time you visit a store, the clerk's list can be short until you have walked past the racks once. After that the mod remembers them.
+- The mod reads each store's own list of racks when the store loads, so the clerk should have everything on your first visit. If a list cannot be read, the clerk sells from the racks you have walked past, and the mod remembers them.
 - To use another key than backslash, change `BACKUP_KEY` at the top of `scripts/clerk_shop.luau`.
 - When you update, keep your own `clerk_shop_racks.txt` so the stores you visited stay remembered.
 
