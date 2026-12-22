@@ -23,7 +23,7 @@ Normally you have to walk to every rack to see what a store has. With this mod y
 ## Install
 
 1. Close the game.
-2. Download `Clerk-Shop-0.7.0.zip` from [Releases](../../releases).
+2. Download `Clerk-Shop-0.7.1.zip` from [Releases](../../releases).
 3. Extract it into the folder where VISE is installed. For larp-more-better, that is the `bin` folder. The files should land here:
    - `plugins/clerk_shop.asi`
    - `plugins/clerk_shop_racks.txt`
