@@ -1,0 +1,66 @@
+#include "../src/shop_list.hpp"
+#include <cstdio>
+#include <set>
+using namespace clerk;
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
+struct Entry { uint32_t item, tag; uint64_t z[2]; };
+static_assert(sizeof(Entry) == entry_size);
+struct Node { uint32_t key, label, flags, x; uint64_t b; Node** kids; uint16_t nk, ck; uint32_t p; Entry* ents; uint16_t ne, ce; uint32_t p2; };
+static_assert(sizeof(Node) == node_size);
+struct Rec { uint32_t set, p; Node** roots; uint16_t n, c; uint32_t p2; void* e; uint16_t ne, ce; uint32_t p3; };
+static_assert(sizeof(Rec) == record_stride);
+struct Db { uint64_t a, b; Rec* recs; uint16_t n, c; uint32_t p; };
+static Node leaf(uint32_t k, Entry* e, uint16_t n) { Node v{}; v.key = k; v.label = k + 1; v.flags = 2; v.ents = e; v.ne = v.ce = n; return v; }
+static Node branch(uint32_t k, Node** kids, uint16_t n) { Node v{}; v.key = k; v.flags = 9; v.b = 1; v.kids = kids; v.nk = v.ck = n; return v; }
+static bool sold(void* user, uint32_t item, uint32_t section) { return static_cast<std::set<uint64_t>*>(user)->count(uint64_t{section} << 32 | item) != 0; }
+// how the game finds a section by key: first match, depth first
+static Node* lookup(Node* n, uint32_t key) { if (n->key == key) return n; for (int i = 0; i < n->nk; ++i) if (Node* h = lookup(n->kids[i], key)) return h; return nullptr; }
+int main()
+{
+    static Entry ea[2]{{100}, {101, 0xD3B360C4, {5, 77}}}, eb[4]{{202}, {201}, {200}, {202}}, ec[1]{{300}}, ed[1]{{400}}, ew[1]{{900}};
+    Node a = leaf(10, ea, 2), b = leaf(20, eb, 4), c = leaf(30, ec, 1), e = leaf(50, ed, 1), empty = leaf(60, nullptr, 0), dup = leaf(10, ea, 2);
+    Node* pk[] = {&b, &c, &dup}; Node par = branch(40, pk, 3);
+    Node* rk[] = {&a, &par, &e, &empty}; Node root = branch(0x44C6B5A1, rk, 4);
+    Node wl = leaf(20, ew, 1); Node* wk[] = {&wl}; Node ward = branch(wardrobe_root, wk, 1);
+    Node other = leaf(20, eb, 4); Node* ok[] = {&other}; Node oroot = branch(0x44C6B5A1, ok, 1);
+    Node *l1[] = {&ward, &root}, *l2[] = {&oroot};
+    Rec recs[2]{}; recs[0].set = 7; recs[0].roots = l1; recs[0].n = 2; recs[1].set = 8; recs[1].roots = l2; recs[1].n = 1;
+    Db db{}; db.recs = recs; db.n = 2; auto* d = reinterpret_cast<uint8_t*>(&db);
+    std::set<uint64_t> shop{uint64_t{10} << 32 | 101, uint64_t{20} << 32 | 202, uint64_t{20} << 32 | 200, uint64_t{30} << 32 | 300}; // section 50 sells nothing here
+    const Node b0 = b, par0 = par, root0 = root;
+    auto same = [](const Node& p, const Node& q) { return std::memcmp(&p, &q, sizeof(Node)) == 0; };
+    static ShopList t;
+    for (int round = 0; round < 3; ++round) {
+        auto r = t.open(d, 7, 20, sold, &shop); // a section two levels down
+        CHECK(r.result == SwapResult::ok && r.items == 4 && r.own == 2 && r.sections == 3 && r.leaves == 6 && t.active());
+        Node* f = pk[0];
+        CHECK(f != &b && f->key == 20 && f->label == 21 && f->flags == 2 && f->b == 0); // still a plain list like the rack's own
+        CHECK(f->kids == nullptr && f->nk == 0 && f->ents != eb && f->ne == 4 && f->ce == 4);
+        CHECK(f->ents[0].item == 202 && f->ents[1].item == 200 && f->ents[2].item == 101 && f->ents[3].item == 300); // own first, unsold and doubles left out
+        CHECK(std::memcmp(&f->ents[2], &ea[1], sizeof(Entry)) == 0 && f->ents[2].tag == 0xD3B360C4 && f->ents[2].z[1] == 77); // whole entries
+        CHECK(t.lists(7, 20, 101) && t.lists(7, 20, 300) && !t.lists(7, 20, 100) && !t.lists(7, 20, 400) && !t.lists(8, 20, 101) && !t.lists(7, 30, 300));
+        CHECK(lookup(&root, 20)->ents == f->ents && lookup(&root, 30) == &c && lookup(&root, 10) == &a);
+        CHECK(wk[0] == &wl && ok[0] == &other);                                // wardrobe and the other character untouched
+        CHECK(same(b, b0) && same(par, par0) && same(root, root0));
+        CHECK(t.open(d, 7, 10, sold, &shop).result != SwapResult::ok);         // no second swap on top
+        CHECK(t.close(d) && !t.active() && pk[0] == &b && !t.close(d) && !t.lists(7, 20, 101));
+    }
+    CHECK(t.open(d, 7, 99, sold, &shop).result == SwapResult::no_section);
+    CHECK(t.open(d, 9, 20, sold, &shop).result == SwapResult::no_menu);
+    CHECK(t.open(d, 7, 40, sold, &shop).result == SwapResult::has_tabs);
+    CHECK(t.open(d, 8, 20, sold, &shop).result == SwapResult::nothing_else);
+    CHECK(t.open(nullptr, 7, 20, sold, &shop).result == SwapResult::no_database && t.open(d, 7, 0, sold, &shop).result == SwapResult::no_database);
+    CHECK(!t.active() && pk[0] == &b);
+    t.open(d, 7, 20, sold, &shop); pk[0] = &c; CHECK(!t.close(d) && pk[0] == &c && !t.active()); pk[0] = &b; // the game replaced it meanwhile
+    t.open(d, 7, 20, sold, &shop); { Node* f = pk[0]; Db db2 = db; db2.n = 1; // the database was reloaded
+    CHECK(!t.close(reinterpret_cast<uint8_t*>(&db2)) && pk[0] == f && !t.active()); pk[0] = &b; }
+    { // more than fits: cut off, never past the end
+        static Entry many[4095], more[4095]; for (uint32_t i = 0; i < 4095; ++i) { many[i].item = 90000 - i; more[i].item = 1 + i; }
+        c.ents = many; c.ne = 4095; e.ents = more; e.ne = 4095;
+        auto r = t.open(d, 7, 20, [](void*, uint32_t, uint32_t) { return true; }, nullptr);
+        CHECK(r.result == SwapResult::ok && r.items == max_items && pk[0]->ne == max_items && t.lists(7, 20, 90000)); t.close(d);
+    }
+    std::printf(fails ? "%d checks failed\n" : "all checks passed\n", fails);
+    return fails != 0;
+}
