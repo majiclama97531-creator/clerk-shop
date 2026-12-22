@@ -112,6 +112,7 @@ std::size_t g_files_next = 0u;
 std::atomic<uint32_t> g_last_file{0u};
 float g_spot[3]{}; // where our own prompt stands
 bool g_has_spot = false;
+bool g_in_shop = false; // racks in reach: look around more often
 uint32_t g_second_type = 0u; // the prompt type the shop gives the other character's line
 std::array<uint32_t, 256> g_read_sections{};
 std::size_t g_read_count = 0u;
@@ -469,8 +470,32 @@ struct Scene {
     bool copy = false;    // the menu's dressed-up copy of a character is there: a shop menu is open
 };
 
-Person g_still{}; // a person who is not marked as staff, but has not moved
-uint64_t g_still_ms = 0u;
+// People around who are not marked as staff, and since when they have not moved.
+// Watched from further away than the clerk's reach, so that the player does not
+// have to wait at the counter.
+constexpr float clerk_reach = 3.f, watch_reach = 10.f;
+constexpr uint64_t still_for_ms = 1000u;
+struct Watched { Person who{}; float x = 0.f, y = 0.f; uint64_t since = 0u, seen = 0u; };
+std::array<Watched, 32> g_watched{};
+
+bool stands_still(Person p, const float (&o)[3], uint64_t now)
+{
+    Watched* w = &g_watched[0]; // theirs, else the one not seen for longest
+    for (auto& e : g_watched) {
+        if (e.who == p) { w = &e; break; }
+        if (e.seen < w->seen)
+            w = &e;
+    }
+    vise::NativeCall sp{};
+    float speed = 1.f;
+    if (ask(sp, native::speed, of(p)))
+        std::memcpy(&speed, sp.ctx.returns, sizeof(speed));
+    // somebody found in the same place after a while away has stood there: no new wait
+    if (!(w->who == p) || !(speed < 0.2f) || std::fabs(o[0] - w->x) + std::fabs(o[1] - w->y) > 0.5f)
+        *w = {p, o[0], o[1], now, now};
+    w->seen = now;
+    return now - w->since >= still_for_ms;
+}
 
 // Whoever stands within reach over a counter: the shop's own staff first (the
 // game marks people its scripts placed), else somebody who stays where they are.
@@ -490,7 +515,7 @@ Scene look_around(Person me, uint32_t mine, const float (&at)[3], uint64_t now)
     if (!copy_bytes(list, &count, 1u) || !copy_bytes(list + 0x10, &count, sizeof(count)) || count > 512u)
         return scene;
     Person staff{}, other{};
-    float staff_away = 3.f, other_away = 3.f;
+    float staff_away = clerk_reach, other_away = clerk_reach;
     for (uint64_t i = 0u; i < count; ++i) {
         Person p{};
         float o[3]{};
@@ -508,34 +533,20 @@ Scene look_around(Person me, uint32_t mine, const float (&at)[3], uint64_t now)
                 scene.copy = true;
             continue;
         }
-        if (away > 3.f || std::fabs(o[2] - at[2]) > 1.2f || !yes(native::human, p) || yes(native::dead, p))
+        if (away > watch_reach || std::fabs(o[2] - at[2]) > 1.2f || !yes(native::human, p) || yes(native::dead, p))
+            continue;
+        const bool still = stands_still(p, o, now);
+        if (away > clerk_reach)
             continue;
         const bool placed = yes(native::script_made, p);
         if (first_time(g_told_people, model))
             say(VISE_LOG_INFO, "clerk_shop: person %08X %.1f m away, placed by a script: %s", model, away, placed ? "yes" : "no");
-        if (away < (placed ? staff_away : other_away)) {
+        if ((placed || still) && away < (placed ? staff_away : other_away)) {
             (placed ? staff : other) = p;
             (placed ? staff_away : other_away) = away;
         }
     }
-    if (staff.valid()) {
-        scene.clerk = staff;
-        return scene;
-    }
-    vise::NativeCall sp{};
-    float speed = 1.f;
-    if (other.valid() && ask(sp, native::speed, of(other)))
-        std::memcpy(&speed, sp.ctx.returns, sizeof(speed));
-    if (!other.valid() || !(speed < 0.2f)) {
-        g_still = {};
-        return scene;
-    }
-    if (!(g_still == other)) {
-        g_still = other;
-        g_still_ms = now;
-    }
-    if (now - g_still_ms >= 1500u)
-        scene.clerk = other;
+    scene.clerk = staff.valid() ? staff : other;
     return scene;
 }
 
@@ -1002,7 +1013,7 @@ void VISE_CALL on_tick(void*, double)
         if (now - (std::max)(last, g_opened_ms) > (last ? 30000u : 60000u))
             put_back(last ? "menu finished" : "no menu was seen");
     }
-    if (now - g_scan_ms < 500u)
+    if (now - g_scan_ms < (g_in_shop ? 200u : 500u))
         return;
     g_scan_ms = now;
 
@@ -1034,6 +1045,8 @@ void VISE_CALL on_tick(void*, double)
         if (line[0])
             say(VISE_LOG_INFO, "%s", line);
     }
+
+    g_in_shop = racks > 0;
 
     // nothing else runs outside shops
     std::string json = "{\"racks\":0,\"clerk\":\"\"}";
@@ -1123,7 +1136,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (submit_rva + sizeof(submit_bytes) > image.image_size ||
         std::memcmp(reinterpret_cast<const void*>(image.base_address + submit_rva), submit_bytes, sizeof(submit_bytes)) != 0)
         return VISE_ERR_NOT_FOUND; // another game build
-    if (const auto st = vise::fill_info(info, "clerk-shop", "0.7.0", "Clerk Shop contributors"); st != VISE_OK)
+    if (const auto st = vise::fill_info(info, "clerk-shop", "0.7.1", "Clerk Shop contributors"); st != VISE_OK)
         return st;
     g_base = image.base_address;
     g_host = api;
@@ -1148,7 +1161,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (lists != VISE_OK)
         say(VISE_LOG_WARN, "clerk_shop: cannot read the stores' own rack lists (status %d)", static_cast<int>(lists));
     load_racks();
-    say(VISE_LOG_INFO, "clerk_shop 0.7.0 ready, %u racks remembered", static_cast<unsigned>(g_seen.size()));
+    say(VISE_LOG_INFO, "clerk_shop 0.7.1 ready, %u racks remembered", static_cast<unsigned>(g_seen.size()));
     return VISE_OK;
 }
 
