@@ -1,4 +1,5 @@
 #include "../src/shop_list.hpp"
+#include "../src/store_file.hpp"
 #include <cstdio>
 #include <set>
 using namespace clerk;
@@ -60,6 +61,20 @@ int main()
         c.ents = many; c.ne = 4095; e.ents = more; e.ne = 4095;
         auto r = t.open(d, 7, 20, [](void*, uint32_t, uint32_t) { return true; }, nullptr);
         CHECK(r.result == SwapResult::ok && r.items == max_items && pk[0]->ne == max_items && t.lists(7, 20, 90000)); t.close(d);
+    }
+    { // section keys and their codes, as found in a real store's file
+        const uint32_t real[][2]{{0x094587F2, 0xF8A062F6}, {0xF9E28A3D, 0x0C25FAFE}, {0x66547044, 0x4FAD48D0}, {0xB305720F, 0x3F14BFA3}, {0x90A649B8, 0x1BC8FE8B}, {0x10F17E2E, 0x2CDBD64E},
+                                 {0xF1261BDC, 0x160EAD75}, {0xDF8CC082, 0x007F8F96}, {0x22461C43, 0x841F09DA}, {0x864E09AF, 0x5FBF8D8E}, {0x48C6D7C5, 0x57BFCCCA}, {0x0CBF2FF6, 0x38212201}};
+        for (const auto& r : real) CHECK(section_code(r[0]) == r[1]);
+        // which file is this store's
+        const auto file = [](uint32_t id, std::vector<RackPoint> r) { StoreFile f; f.id = id; for (auto& p : r) p.code = section_code(p.code); f.racks = std::move(r); return f; };
+        std::vector<StoreFile> files{file(1, {{10, 0, 100, 100, 1, true}, {11, 0, 105, 100, 1, true}}), file(2, {{10, 0, 130, 100, 1, true}, {12, for_women, 131, 100, 1, true}}),
+                                     file(3, {{20, 0, 1, 1, 1, true}, {21, 0, 2, 1, 1, true}, {22, 0, 0, 0, 0, false}})};
+        CHECK(find_store(files, {10, 130.5f, 100}, {})->id == 2 && find_store(files, {10, 100, 100}, {})->id == 1); // next-door stores are told apart
+        CHECK(!find_store(files, {11, 131, 100}, {}) && !find_store({}, {10, 1, 1}, {}));
+        const std::vector<KnownRack> three{{20, 900, 900}, {21, 901, 900}, {22, 902, 900}}, two{three[0], three[1]};
+        CHECK(find_store(files, three[0], three)->id == 3 && !find_store(files, two[0], two)); // other coordinates: by what is sold, only when sure
+        files.push_back(files[2]); CHECK(!find_store(files, three[0], three));
     }
     std::printf(fails ? "%d checks failed\n" : "all checks passed\n", fails);
     return fails != 0;

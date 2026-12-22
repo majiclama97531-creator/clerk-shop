@@ -1,5 +1,6 @@
 // Runs the built plugin against a fake game that sets racks up in the order seen
 // in a real clothing store, with people standing around.
+#include "../src/store_file.hpp"
 #include <vise.hpp>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -16,7 +17,7 @@ static int fails = 0;
 struct Ctx { uint64_t* args; uint64_t* result; int32_t n, r; };
 using H = void(Ctx*);
 using Make = uint64_t(void*, uint64_t, const float*, const void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-constexpr uint64_t MAKE = 0x04513E70, SOURCE = 0x03E8E090, LABEL = 0x045077B0, UNGROUP = 0x0450A780, SUBMIT = 0x04465310, OPTION = 0x044FBFC0, VISIT = 0x044CAFC0;
+constexpr uint64_t MAKE = 0x04513E70, SOURCE = 0x03E8E090, LABEL = 0x045077B0, UNGROUP = 0x0450A780, SUBMIT = 0x04465310, OPTION = 0x044FBFC0, VISIT = 0x044CAFC0, DATAGET = 0x03CD5240, DATACLOSE = 0x03CD4D80, DATAUNLOAD = 0x03CD5070;
 constexpr uint32_t LUCIA = 0x9D28EA9C, JASON = 0x39C5D33F, RULES = 0x99FE0B46, RULESJ = 0x1BD6BD4D;
 static uint8_t* image; static constexpr uint64_t image_size = 0x0B000000;
 static std::map<uint64_t, void*> hooks; static std::vector<std::string> logs, states, results;
@@ -90,6 +91,20 @@ static vise_status_t natives(void*, uint64_t hash, vise_native_ctx_v1* c)
     }
     CHECK(!"unknown native"); return VISE_ERR_NOT_FOUND;
 }
+// a store's data file as the game has it in memory: root > kind > points > item...
+struct FakeFile {
+    struct Value { uint32_t name, hash, index; uint8_t kind, is_hash; uint16_t pad; };
+    struct Item { uint32_t name; uint16_t parent, child, next, prev, first; uint8_t count, pad; };
+    std::vector<Value> values; std::vector<float> vectors; std::vector<Item> items{{0xC090AFAD, 0xFFFF, 1, 0xFFFF, 0xFFFF, 0, 0, 0}, {0x77, 0, 2, 0xFFFF, 0xFFFF, 0, 0, 0}, {0x87F41B44, 1, 3, 0xFFFF, 0xFFFF, 0, 0, 0}};
+    alignas(8) uint8_t data[0x60]{}, file[0x30]{}, holder[0x90]{};
+    void add(uint32_t section, float x, float y, float z, uint32_t gender = 0) {
+        const auto first = uint16_t(values.size()); values.push_back({0x15906666, clerk::section_code(section), 0, 2, 1, 0}); if (gender) values.push_back({0x1234, gender, 0, 2, 1, 0});
+        values.push_back({0x98A6CEEA, 1, uint32_t(vectors.size() / 3), 1, 0, 0}); vectors.insert(vectors.end(), {x, y, z});
+        items.push_back({0xD3B360C4, 2, 0xFFFF, uint16_t(items.size() + 1), 0xFFFF, first, uint8_t(values.size() - first), 0}); }
+    uint8_t* finish(uint32_t id, bool loaded = true) { items.back().next = 0xFFFF; auto put = [](uint8_t* p, auto v) { std::memcpy(p, &v, sizeof(v)); };
+        put(data + 4, uint32_t(values.size())); put(data + 8, values.data()); put(data + 0x28, vectors.data()); put(data + 0x44, uint32_t(items.size())); put(data + 0x48, items.data());
+        put(file + 8, &data[0]); put(file + 0x10, id); file[0x2D] = loaded; put(holder + 0x88, &file[0]); return holder; }
+};
 int main(int, char** argv)
 {
     image = static_cast<uint8_t*>(VirtualAlloc(nullptr, image_size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
@@ -126,7 +141,7 @@ int main(int, char** argv)
     const HMODULE m = LoadLibraryA(argv[1]); CHECK(m != nullptr); if (!m) return 1;
     auto init = reinterpret_cast<vise_plugin_entry_fn>(reinterpret_cast<void*>(GetProcAddress(m, "vise_plugin_init")));
     auto stop = reinterpret_cast<vise_plugin_shutdown_fn>(reinterpret_cast<void*>(GetProcAddress(m, "vise_plugin_shutdown")));
-    vise_plugin_info_v1 info{}; info.size = sizeof(info); CHECK(init(&h, &info) == VISE_OK); CHECK(hooks.size() == 6 && tick && on_open && on_hello);
+    vise_plugin_info_v1 info{}; info.size = sizeof(info); CHECK(init(&h, &info) == VISE_OK); CHECK(hooks.size() == 9 && tick && on_open && on_hello);
     { uint8_t jmp[] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0}; void* f = reinterpret_cast<void*>(&g_submit); std::memcpy(jmp + 2, &f, 8); std::memcpy(image + SUBMIT, jmp, sizeof(jmp)); }
     // 1: out in the world nothing is asked of the game at all
     for (int i = 0; i < 5; ++i) ticks(110);
@@ -212,6 +227,27 @@ int main(int, char** argv)
     ticks(510);
     { std::FILE* f = nullptr; std::string all; char row[200]; if (!fopen_s(&f, file.c_str(), "rb") && f) { while (std::fgets(row, sizeof(row), f)) all += row; std::fclose(f); }
       const char* want = "9D28EA9C 99FE0B46 FAF3C3BD 1853.0 693.0\n"; CHECK(all.find(want) != std::string::npos && all.find(want) == all.rfind(want) && all.find("39C5D33F 1BD6BD4D BC41C7C2 1851.0 690.0\n") != std::string::npos && all.find("11111111") == std::string::npos); } // kept for the next visit, once each
+    // 10b: a store never visited before: the clerk sells from racks the player has not been near, from the store's own file
+    { for (int i = 0; i < 40; ++i) ticks(1); played = 0xD058819F; people.clear(); people[1] = {0x3F959856, 5000, 5000, 4.6f, 0, true, false, true};
+      static FakeFile other, mine, plain; static uint8_t* list[3]; static uint64_t manager[3]{};
+      other.add(0x28ABCF3B, 4000, 5000, 4); mine.add(0x28ABCF3B, 5000, 5001, 4.6f); mine.add(0xFAF3C3BD, 5012, 5009, 4.6f); mine.add(0x958ED071, 5011, 5009, 4.6f, 0x294A7B74); mine.add(0x1E2BAB94, 5001, 5001, 4.6f, 0x294A7B74); mine.add(0x11111111, 5002, 5001, 4.6f, 0xB7272037);
+      plain.values.push_back({0x40B9A168, 5, 0, 2, 1, 0}); plain.items.push_back({0xD3B360C4, 2, 0xFFFF, 0xFFFF, 0xFFFF, 0, 1, 0});
+      list[0] = plain.finish(0x501); list[1] = other.finish(0x502); list[2] = mine.finish(0x503, false);
+      manager[1] = reinterpret_cast<uint64_t>(list); manager[2] = 3; const uint64_t gl = rack(5000, 5001, 4.6f, LUCIA, RULES, 0x28ABCF3B, {1, 2}), gj = rack(5001, 5001, 4.6f, JASON, RULESJ, 0x1E2BAB94, {6});
+      call(DATAGET, {0x503, 0x15906666, 0, 3}); ask("[1]"); CHECK(results.back() == "\"opening one section\"" && said("no rack list found for this store")); // no list of files in the game yet: as before
+      uint64_t* pm = manager; std::memcpy(image + 0x0AAD45A0, &pm, 8);
+      call(DATAGET, {0x501, 0x15906666, 0, 3}); call(DATAGET, {0x502, 0x15906666, 0, 3}); call(DATAGET, {0x503, 0x15906666, 0, 3}); // the last one is still loading
+      ask("[1]"); CHECK(results.back() == "\"opening one section\"" && kids[0] == &a);                                          // the other store's file is not used
+      mine.file[0x2D] = 1; call(DATAUNLOAD, {0x503}); ask("[1]");
+      CHECK(results.back() == "\"opening\"" && kids[0] != &a && kids[0]->ne == 2 && kids[0]->ents[0].item == 2 && kids[0]->ents[1].item == 3 && said("has 5 racks, 2 for the other character only; 3 sections for this one") && said("known only from the store's own list"));
+      CHECK(call(SOURCE, {4, LUCIA, RULES, 0x28ABCF3B, 0}) == 0); // a rack for Jason only is not hers
+      ticks(510); ticks(510); CHECK(said("read a store's rack list: 00000503, 00000077, 5 racks, the first at 5000.0 5001.0 4.6"));
+      static FakeFile bad; bad.add(0x28ABCF3B, 1, 1, 1); list[0] = bad.finish(0x504); const uint32_t huge = 60000; std::memcpy(bad.data + 0x44, &huge, 4); const uint64_t junk = 0x7FFF00000000; std::memcpy(bad.data + 0x48, &junk, 8);
+      call(DATAGET, {0x504, 1, 0, 1}); call(DATACLOSE, {0x999}); { Ctx q{nullptr, nullptr, -1, 0}; hook(DATAGET)(&q); hook(DATACLOSE)(&q); hook(DATAUNLOAD)(&q); }
+      std::memcpy(image + 0x0AAD45A0, &junk, 8); call(DATAGET, {0x505, 1, 0, 1}); ask("[1]"); CHECK(results.back() == "\"opening\"" && kids[0]->ne == 2); // broken data changes nothing
+      { uint64_t args[4]{0x503, 1, 0, 1}, r[4]{}; Ctx q{args, r, 4, 0}; auto* f = hook(DATAGET); const auto t0 = std::chrono::steady_clock::now(); for (int i = 0; i < 1000000; ++i) f(&q);
+        const auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / 1e6; std::printf("reading a data value costs %.1f ns more\n", ns); CHECK(ns < 200); }
+      call(UNGROUP, {gl}); call(UNGROUP, {gj}); rack(5000, 5001, 4.6f, LUCIA, RULES, 0x28ABCF3B, {1, 2}); }
     // 11: cost of listening while no rack is being set up and no menu is open
     ask("[1]"); stop(&h); CHECK(kids[0] == &a && jk[0] == &j);
     { uint64_t args[5]{1, LUCIA, RULES, 5, 0}, r[4]{}; Ctx q{args, r, 5, 0}; auto* f = hook(LABEL); const auto t0 = std::chrono::steady_clock::now(); for (int i = 0; i < 1000000; ++i) f(&q);
