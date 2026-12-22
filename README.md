@@ -10,9 +10,7 @@ Normally you have to walk to every rack to see what a store has. With this mod y
 - Works in clothing stores and shoe stores
 - Only sells what that store really has on its racks
 - Alone, you get one prompt: **ALL CLOTHING**
-- With both characters in the store, you get two:
-  - **Triangle**: Jason's clothes
-  - **Square**: Lucia's clothes
+- With both characters in the store, you get two, **Triangle** and **Square**: one for each character's clothes
 - The normal racks keep working as before
 - F7 opens the menu from anywhere in the store, in case the prompt does not show
 
