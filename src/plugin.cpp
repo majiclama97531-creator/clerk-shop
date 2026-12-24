@@ -60,7 +60,7 @@ constexpr uint8_t submit_bytes[] = {0x56, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x
 
 namespace native {
 constexpr uint64_t player_ped = 0x6471F11FF69D8A77ull, coords = 0x6C660BB25792A0F9ull, model = 0x6DEF2C9A2589560Cull,
-                   speed = 0x5ACC207E04945AEFull, script_made = 0xB24B442EEC7E6F09ull, dead = 0x18AFB44582A4E077ull,
+                   speed = 0x5ACC207E04945AEFull, dead = 0x18AFB44582A4E077ull,
                    human = 0x566D8862467FF9E2ull, nearby = 0x8173B594DC070A03ull,
                    who_am_i = 0x6BB683FC651CCE47ull, partner = 0xDA47D31E9BE29968ull,
                    words_set = 0x5649534554584C31ull, words_clear = 0x5649534554584C30ull, words_get = 0x5649534554584C47ull;
@@ -74,6 +74,20 @@ constexpr StoreType store_types[] = {
     {0x2D628655u, "formal clothing", true}, {0x5FEF989Bu, "sports clothing", true},
     {0xDD94C23Eu, "thrift clothing", true}, {0x6DDC7642u, "souvenir", false},
     {0x3F50F40Fu, "other", false},
+};
+
+// The people who work in the clothing and shoe stores: the low half of the
+// game's number for their model name. Everybody else in a store is a customer.
+constexpr uint32_t staff_models[] = {
+    0x95B81ACAu, 0xDD48829Du, // s_f_x_aa_clothingshoplow_00, s_m_...
+    0x3777D901u, 0x56DEADC4u, // s_f_x_aa_shopkeeperclothingmid_00, s_m_...
+    0x35C9757Bu, 0xD13FE2B0u, // s_f_x_aa_shopkeeperclothinghigh_00, s_m_...
+    0x1277EC66u, 0x9A2B3B85u, // s_f_x_aa_shopkeeperclothingstorefashion_00, s_m_...
+    0x76A829D0u, 0xB1D61380u, // s_f_x_aa_shopkeepereris_00, s_m_...
+    0xA0FE9FC9u, 0xEF28B002u, // s_f_x_aa_shopkeeperthrifthip_00, s_m_...
+    0x5FEA8E1Eu, 0xB13947AAu, // s_f_x_aa_shopkeepershoestafflow_00, s_m_...
+    0x96546703u, 0xC1864120u, // s_f_x_aa_shopkeepershoestaffmall_00, s_m_...
+    0xDBE180FDu, 0xAF0D7473u, // a_f_x_kl_genshopkeeper_00, a_m_...
 };
 
 // One line of one rack. A rack both characters can use has two: the second
@@ -470,7 +484,9 @@ struct Scene {
     bool copy = false;    // the menu's dressed-up copy of a character is there: a shop menu is open
 };
 
-// People around who are not marked as staff, and since when they have not moved.
+bool works_here(uint32_t model) { return std::find(std::begin(staff_models), std::end(staff_models), model) != std::end(staff_models); }
+
+// The staff around, and since when they have not moved.
 // Watched from further away than the clerk's reach, so that the player does not
 // have to wait at the counter.
 constexpr float clerk_reach = 3.f, watch_reach = 10.f;
@@ -497,8 +513,8 @@ bool stands_still(Person p, const float (&o)[3], uint64_t now)
     return now - w->since >= still_for_ms;
 }
 
-// Whoever stands within reach over a counter: the shop's own staff first (the
-// game marks people its scripts placed), else somebody who stays where they are.
+// The clerk is the nearest of the shop's staff who stands within reach over a
+// counter. Customers never are, however long they stand there.
 Scene look_around(Person me, uint32_t mine, const float (&at)[3], uint64_t now)
 {
     Scene scene{};
@@ -514,8 +530,7 @@ Scene look_around(Person me, uint32_t mine, const float (&at)[3], uint64_t now)
     uint64_t count = 0u;
     if (!copy_bytes(list, &count, 1u) || !copy_bytes(list + 0x10, &count, sizeof(count)) || count > 512u)
         return scene;
-    Person staff{}, other{};
-    float staff_away = clerk_reach, other_away = clerk_reach;
+    float clerk_away = clerk_reach;
     for (uint64_t i = 0u; i < count; ++i) {
         Person p{};
         float o[3]{};
@@ -535,18 +550,16 @@ Scene look_around(Person me, uint32_t mine, const float (&at)[3], uint64_t now)
         }
         if (away > watch_reach || std::fabs(o[2] - at[2]) > 1.2f || !yes(native::human, p) || yes(native::dead, p))
             continue;
-        const bool still = stands_still(p, o, now);
+        const bool staff = works_here(model), still = staff && stands_still(p, o, now);
         if (away > clerk_reach)
             continue;
-        const bool placed = yes(native::script_made, p);
         if (first_time(g_told_people, model))
-            say(VISE_LOG_INFO, "clerk_shop: person %08X %.1f m away, placed by a script: %s", model, away, placed ? "yes" : "no");
-        if ((placed || still) && away < (placed ? staff_away : other_away)) {
-            (placed ? staff : other) = p;
-            (placed ? staff_away : other_away) = away;
+            say(VISE_LOG_INFO, "clerk_shop: person %08X %.1f m away, works here: %s", model, away, staff ? "yes" : "no");
+        if (still && away < clerk_away) {
+            scene.clerk = p;
+            clerk_away = away;
         }
     }
-    scene.clerk = staff.valid() ? staff : other;
     return scene;
 }
 
@@ -1136,7 +1149,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (submit_rva + sizeof(submit_bytes) > image.image_size ||
         std::memcmp(reinterpret_cast<const void*>(image.base_address + submit_rva), submit_bytes, sizeof(submit_bytes)) != 0)
         return VISE_ERR_NOT_FOUND; // another game build
-    if (const auto st = vise::fill_info(info, "clerk-shop", "0.7.1", "Clerk Shop contributors"); st != VISE_OK)
+    if (const auto st = vise::fill_info(info, "clerk-shop", "0.7.2", "Clerk Shop contributors"); st != VISE_OK)
         return st;
     g_base = image.base_address;
     g_host = api;
@@ -1161,7 +1174,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (lists != VISE_OK)
         say(VISE_LOG_WARN, "clerk_shop: cannot read the stores' own rack lists (status %d)", static_cast<int>(lists));
     load_racks();
-    say(VISE_LOG_INFO, "clerk_shop 0.7.1 ready, %u racks remembered", static_cast<unsigned>(g_seen.size()));
+    say(VISE_LOG_INFO, "clerk_shop 0.7.2 ready, %u racks remembered", static_cast<unsigned>(g_seen.size()));
     return VISE_OK;
 }
 
