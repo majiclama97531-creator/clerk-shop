@@ -8,6 +8,7 @@ Normally you have to walk to every rack to see what a store has. With this mod y
 
 - The whole store in one menu, opened at the clerk
 - Works in clothing stores and shoe stores
+- Only the store's own staff can open the menu, not the customers
 - Only sells what that store really has on its racks
 - Alone, you get one prompt: **ALL CLOTHING**
 - With both characters in the store, you get two, **Triangle** and **Square**: one for each character's clothes
@@ -23,7 +24,7 @@ Normally you have to walk to every rack to see what a store has. With this mod y
 ## Install
 
 1. Close the game.
-2. Download `Clerk-Shop-0.7.1.zip` from [Releases](../../releases).
+2. Download `Clerk-Shop-0.7.2.zip` from [Releases](../../releases).
 3. Extract it into the folder where VISE is installed. For larp-more-better, that is the `bin` folder. The files should land here:
    - `plugins/clerk_shop.asi`
    - `plugins/clerk_shop_racks.txt`
