@@ -22,6 +22,7 @@ constexpr uint32_t LUCIA = 0x9D28EA9C, JASON = 0x39C5D33F, RULES = 0x99FE0B46, R
 static uint8_t* image; static constexpr uint64_t image_size = 0x0B000000;
 static std::map<uint64_t, void*> hooks; static std::vector<std::string> logs, states, results;
 static vise_tick_fn tick; static vise_event_fn on_open, on_hello;
+static int asked_placed; // the game does not mark clerks this way: must not be used
 static int next_id = 100, native_calls; static uint64_t stack_seen[6]; static uint32_t sent_action, sent_type; static float sent[3]; static int sent_count;
 struct Entry { uint32_t item, tag; uint64_t z[2]; };
 struct Node { uint32_t key, label, flags, x; uint64_t b; Node** kids; uint16_t nk, ck; uint32_t p; Entry* ents; uint16_t ne, ce; uint32_t p2; };
@@ -78,7 +79,7 @@ static vise_status_t natives(void*, uint64_t hash, vise_native_ctx_v1* c)
     case 0x6C660BB25792A0F9: if (!p) return VISE_ERR_NOT_FOUND; std::memcpy(c->returns, &p->x, 12); return VISE_OK;
     case 0x6DEF2C9A2589560C: c->returns[0] = p ? p->model : 0; return VISE_OK;
     case 0x5ACC207E04945AEF: if (p) std::memcpy(c->returns, &p->speed, 4); return VISE_OK;
-    case 0xB24B442EEC7E6F09: c->returns[0] = p && p->placed; return VISE_OK;
+    case 0xB24B442EEC7E6F09: ++asked_placed; c->returns[0] = p && p->placed; return VISE_OK;
     case 0x18AFB44582A4E077: c->returns[0] = p && p->dead; return VISE_OK;
     case 0x566D8862467FF9E2: c->returns[0] = p && p->human; return VISE_OK;
     case 0x6BB683FC651CCE47: c->returns[0] = played; return VISE_OK;
@@ -164,7 +165,7 @@ int main(int, char** argv)
     CHECK(call(SOURCE, {3, LUCIA, RULES, 0x28ABCF3B, 0}) == 1 && call(SOURCE, {4, LUCIA, RULES, 0x28ABCF3B, 0}) == 1);  // from other sections: the menu keeps them
     CHECK(call(SOURCE, {5, LUCIA, RULES, 0x28ABCF3B, 0}) == 0 && call(SOURCE, {3, JASON, RULES, 0x28ABCF3B, 0}) == 0 && call(SOURCE, {8, LUCIA, RULES, 0x28ABCF3B, 0}) == 0);  // not sold, other set, no rack
     // 4: the menu shows a dressed-up copy of her; once that is gone everything is put back
-    people[20] = {0x3F959856, 1851, 690, 4.6f, 0, true, false, true}; people[7] = {0xC5, 1852, 690, 4.6f, 0, true, false, true};
+    people[20] = {0x3F959856, 1851, 690, 4.6f, 0, true, false, true}; people[7] = {0xDD48829D, 1852, 690, 4.6f, 0, true, false, true};
     ticks(510); CHECK(kids[0] != &a && state("clerk") == ""); ticks(1500); CHECK(kids[0] != &a); // no prompt over an open menu
     people.erase(20); ticks(510); CHECK(kids[0] != &a); ticks(800); CHECK(kids[0] == &a && words_now.empty() && said("menu closed") && call(SOURCE, {3, LUCIA, RULES, 0x28ABCF3B, 0}) == 0);
     // 5: alone at the clerk: one line, ours; with Jason there too: his line, with the shop's own portrait
@@ -172,7 +173,7 @@ int main(int, char** argv)
     CHECK(state("x") == "1852.000" && state("z") == "4.950" && state("a") == "true" && state("c") == "14"); // stands on the clerk, set up like the racks
     { const auto n = state("racks"); alignas(16) float p[4] = {1852, 690, 4.95f, 0}, zero[4]{}; uint64_t o{}; const uint64_t g = reinterpret_cast<Make*>(hooks[MAKE])(&o, 0xAF7C55A7, p, zero, 0, 0, 0, 0, 0, 0);
       call(OPTION, {g, 0x86466347}); call(SOURCE, {7, JASON, RULESJ, 0x3AAA6AC8, 0}); ticks(510); CHECK(state("racks") == n && state("c") == "14"); }  // our own prompt is no rack
-    people[7].x = 1852.2f; ticks(510); CHECK(state("x") == "1852.000"); people[7].x = 1851; ticks(510); CHECK(state("x") == "1851.000"); people[7].x = 1852;
+    people[7].x = 1852.2f; ticks(510); CHECK(state("x") == "1852.000"); people[7].x = 1851; for (int i = 0; i < 4; ++i) ticks(510); CHECK(state("x") == "1851.000"); people[7].x = 1852; for (int i = 0; i < 4; ++i) ticks(510);
     people[5] = {0x1545B75D, 1850, 685, 4.6f, 0, true, false, true}; partner_id = 5;
     #define JASONS "<img id='jason'/>\xE2\x80\x8A JASON'S CLOTHING"
     ticks(510); CHECK(one(1, "ALL CLOTHING", true)); // the list of prompt types is not loaded: never two lines on one button
@@ -199,15 +200,20 @@ int main(int, char** argv)
     people[2] = {0xC1, 1851, 690, 4.6f, 1.4f, false, false, true};  // a shopper walking past
     people[3] = {0xC2, 1850, 690.5f, 4.6f, 0, true, true, true};    // dead
     people[4] = {0xC3, 1850, 690.5f, 4.6f, 0, true, false, false};  // an animal
-    people[6] = {0xC4, 1850, 700, 4.6f, 0, true, false, true};      // staff, far away
+    people[6] = {0x56DEADC4, 1850, 700, 4.6f, 0, true, false, true};      // staff, far away
     ticks(510); CHECK(state("clerk") == "");
-    people[8] = {0xC6, 1852, 690, 4.6f, 0, false, false, true}; people.erase(2);  // not marked as staff, but stays put
+    // customers and other shops' staff who stand right there, for long: never the clerk. All seen as "clerks" by 0.7.1.
+    people.erase(2); { uint64_t id = 30; for (uint32_t kind : {0xB567AAB7u, 0xB16A085Eu, 0x97F41210u, 0x4FA2199Eu, 0x052ADE88u, 0x07E2F9A3u, 0x04C8BF4Fu, 0x0E619966u}) people[id++] = {kind, 1850.5f, 690, 4.6f, 0, id % 2 == 0, false, true}; }
+    for (int i = 0; i < 6; ++i) { ticks(510); CHECK(state("clerk") == ""); } CHECK(said("person B567AAB7 0.5 m away, works here: no"));
+    people[8] = {0xEF28B002, 1852, 690, 4.6f, 0, false, false, true};  // the real one comes to the counter, further away than the customers
     ticks(510); CHECK(state("clerk") == ""); for (int i = 0; i < 4; ++i) ticks(510);
-    CHECK(state("clerk").substr(0, 2) == "08");
+    CHECK(state("clerk").substr(0, 2) == "08" && said("person EF28B002 2.0 m away, works here: yes")); for (uint64_t id = 30; id < 38; ++id) people.erase(id);
+    // every kind of staff, one at a time
+    for (uint32_t kind : {0x95B81ACAu, 0xDD48829Du, 0x3777D901u, 0x56DEADC4u, 0x35C9757Bu, 0xD13FE2B0u, 0x1277EC66u, 0x9A2B3B85u, 0x76A829D0u, 0xB1D61380u, 0xA0FE9FC9u, 0x5FEA8E1Eu, 0xB13947AAu, 0x96546703u, 0xC1864120u, 0xDBE180FDu, 0xAF0D7473u, 0xEF28B002u}) { people[8].model = kind; ticks(210); CHECK(state("clerk").substr(0, 2) == "08"); }
     // 7b: somebody who stood there while the player walked up is the clerk at once; one who just stopped, or walks, is not
     people[8].x = 1856; ticks(510); CHECK(state("clerk") == ""); for (int i = 0; i < 6; ++i) ticks(210); // six metres away: watched, no prompt
     { auto& me = people[1]; const float was = me.x; me.x = was + 4; ticks(210); CHECK(state("clerk").substr(0, 2) == "08"); me.x = was; }
-    people[9] = {0xC7, 1851, 690, 4.6f, 1.4f, false, false, true}; ticks(210); CHECK(state("clerk") == ""); people[9].speed = 0; ticks(210); CHECK(state("clerk") == "");
+    people[9] = {0x1277EC66, 1851, 690, 4.6f, 1.4f, false, false, true}; ticks(210); CHECK(state("clerk") == ""); people[9].speed = 0; ticks(210); CHECK(state("clerk") == "");
     for (int i = 0; i < 4; ++i) { people[9].x += i % 2 ? 0.8f : -0.8f; ticks(400); } CHECK(state("clerk") == ""); // keeps moving about
     people.erase(9); people[8].x = 1852; ticks(210); CHECK(state("clerk") == ""); for (int i = 0; i < 6; ++i) ticks(210); CHECK(state("clerk").substr(0, 2) == "08");
     // 8: a shop with nothing for her: his line alone, greyed out (not here)
@@ -258,5 +264,6 @@ int main(int, char** argv)
     ask("[1]"); stop(&h); CHECK(kids[0] == &a && jk[0] == &j);
     { uint64_t args[5]{1, LUCIA, RULES, 5, 0}, r[4]{}; Ctx q{args, r, 5, 0}; auto* f = hook(LABEL); const auto t0 = std::chrono::steady_clock::now(); for (int i = 0; i < 1000000; ++i) f(&q);
       const auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / 1e6; std::printf("listening costs %.1f ns a call\n", ns); CHECK(ns < 50); }
+    CHECK(asked_placed == 0);
     std::printf(fails ? "%d plugin checks failed\n" : "all plugin checks passed\n", fails); return fails != 0;
 }
