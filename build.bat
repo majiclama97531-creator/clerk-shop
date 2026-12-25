@@ -11,5 +11,11 @@ cl %F% tests\test_list.cpp /Fe:build\test_list.exe || exit /b 1
 build\test_list.exe || exit /b 1
 cl %F% /Isdk /LD src\plugin.cpp /Fe:build\clerk_shop.asi /link /IMPLIB:build\clerk_shop.lib || exit /b 1
 cl %F% /Isdk tests\test_plugin.cpp /Fe:build\test_plugin.exe || exit /b 1
+rem "build.bat notest" only builds, so the two long tests can be run side by side
+if "%1"=="notest" echo built & exit /b 0
 build\test_plugin.exe build\clerk_shop.asi || exit /b 1
+rem and again with another mod's jump on the same game functions
+if not exist build\jumped mkdir build\jumped
+copy /y build\clerk_shop.asi build\jumped\ >nul || exit /b 1
+build\test_plugin.exe build\jumped\clerk_shop.asi jumped || exit /b 1
 echo built
