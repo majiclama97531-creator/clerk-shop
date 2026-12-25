@@ -57,10 +57,37 @@ int main()
     t.open(d, 7, 20, sold, &shop); { Node* f = pk[0]; Db db2 = db; db2.n = 1; // the database was reloaded
     CHECK(!t.close(reinterpret_cast<uint8_t*>(&db2)) && pk[0] == f && !t.active()); pk[0] = &b; }
     { // more than fits: cut off, never past the end
-        static Entry many[4095], more[4095]; for (uint32_t i = 0; i < 4095; ++i) { many[i].item = 90000 - i; more[i].item = 1 + i; }
-        c.ents = many; c.ne = 4095; e.ents = more; e.ne = 4095;
+        static Entry many[14000], more[14000]; for (uint32_t i = 0; i < 14000; ++i) { many[i].item = 90000 - i; more[i].item = 1 + i; }
+        c.ents = many; c.ne = 14000; e.ents = more; e.ne = 14000;
         auto r = t.open(d, 7, 20, [](void*, uint32_t, uint32_t) { return true; }, nullptr);
-        CHECK(r.result == SwapResult::ok && r.items == max_items && pk[0]->ne == max_items && t.lists(7, 20, 90000)); t.close(d);
+        CHECK(r.result == SwapResult::ok && r.cut == 2 && r.own == 3 && r.items <= few_items && r.items >= few_items - 1 && pk[0]->ne == r.items);
+        CHECK(t.lists(7, 20, 90000) && t.lists(7, 20, 1) && !t.lists(7, 20, 4000) && !t.lists(7, 20, 91) && !t.lists(7, 20, 90000 - 91)); // both big ones, not one of them only
+        for (uint16_t i = 0; i < pk[0]->ne; ++i) CHECK(pk[0]->ents[i].item != 0 && t.lists(7, 20, pk[0]->ents[i].item)); // shown is what the shop agrees to sell
+        CHECK(pk[0]->ents[0].item == 202 && t.lists(7, 20, 100) && t.lists(7, 20, 101)); t.close(d); // small sections stay whole, the nearest first
+        for (uint16_t n : {uint16_t{72}, uint16_t{73}}) { // 5 small ones + twice n: as many as are left alone, then one too many
+            c.ne = e.ne = n; r = t.open(d, 7, 20, [](void*, uint32_t, uint32_t) { return true; }, nullptr);
+            CHECK(r.result == SwapResult::ok && (n == 72 ? r.items == 149 && r.cut == 0 : r.items <= few_items && r.cut == 2)); t.close(d); } // the first ones of both, not only of the nearest
+    }
+    { // one section at a time: the rack shows another one, whole
+        static Entry all[14000]; for (uint32_t i = 0; i < 14000; ++i) all[i].item = 5000 + i;
+        c.ents = all; c.ne = 14000; c.label = 77; const Node ka = a, kb = b, kc = c, kp = par;
+        const auto racks = [](void*, uint32_t item, uint32_t k) { return item != 0 && (k == 10 || k == 20 || k == 30); };
+        ShopList::Sections out{}; CHECK(t.sections(d, 7, 20, racks, nullptr, out) == 3 && out[0] == 10 && out[1] == 20 && out[2] == 30 && !t.active()); // in the game's order, once each, 50 and 60 sell nothing
+        CHECK(t.sections(d, 7, 999, racks, nullptr, out) == 0 && t.sections(nullptr, 7, 20, racks, nullptr, out) == 0 && t.sections(d, 9, 20, racks, nullptr, out) == 0);
+        CHECK(t.count(d, 7, 20, 30) == 14000 && t.count(d, 7, 20, 60) == 0 && t.count(d, 7, 20, 999) == 0 && t.count(d, 7, 999, 20) == 0 && t.count(nullptr, 7, 20, 30) == 0);
+        for (int round = 0; round < 3; ++round) {
+            CHECK(t.open_as(d, 7, 20, 30).result == SwapResult::ok && t.active()); Node* f = pk[0];
+            CHECK(f != &b && f->key == 20 && f->label == 77 && f->ents == all && f->ne == 14000 && f->nk == 0 && pk[1] == &c); // under the rack's own key
+            CHECK(t.real_section(7, 20) == 30 && t.real_section(8, 20) == 20 && t.real_section(7, 10) == 10 && t.real_section(7, 30) == 30 && !t.lists(7, 20, 5000));
+            CHECK(t.open_as(d, 7, 20, 10).result != SwapResult::ok && t.sections(d, 7, 20, racks, nullptr, out) == 0); // no second one on top
+            CHECK(t.close(d) && pk[0] == &b && t.real_section(7, 20) == 20 && !t.active() && !t.close(d));
+        }
+        CHECK(t.open_as(d, 7, 20, 20).result == SwapResult::nothing_else && t.open_as(d, 7, 20, 40).result == SwapResult::nothing_else && t.open_as(d, 7, 20, 999).result == SwapResult::nothing_else && t.open_as(d, 7, 999, 20).result == SwapResult::no_section);
+        CHECK(!t.active() && pk[0] == &b && same(ka, a) && same(kb, b) && same(kc, c) && same(kp, par)); // the game's own are never written to
+        t.open_as(d, 7, 20, 30); pk[0] = &c; CHECK(!t.close(d) && pk[0] == &c && t.real_section(7, 20) == 20); pk[0] = &b; // the game replaced it meanwhile
+        static std::vector<Node> lots; static std::vector<Node*> lk; static Entry sh[1]{{1}}; lots.reserve(300); for (uint32_t i = 0; i < 300; ++i) { lots.push_back(leaf(1000 + i, sh, 1)); lk.push_back(&lots[i]); }
+        Node big = branch(0x44C6B5A1, lk.data(), 300); Node* bl[] = {&big}; Rec gr{}; gr.set = 7; gr.roots = bl; gr.n = 1; Db gd{}; gd.recs = &gr; gd.n = 1;
+        CHECK(t.sections(reinterpret_cast<uint8_t*>(&gd), 7, 1005, [](void*, uint32_t, uint32_t) { return true; }, nullptr, out) == max_sections && out[127] == 1127); // never past the end
     }
     { // section keys and their codes, as found in a real store's file
         const uint32_t real[][2]{{0x094587F2, 0xF8A062F6}, {0xF9E28A3D, 0x0C25FAFE}, {0x66547044, 0x4FAD48D0}, {0xB305720F, 0x3F14BFA3}, {0x90A649B8, 0x1BC8FE8B}, {0x10F17E2E, 0x2CDBD64E},
