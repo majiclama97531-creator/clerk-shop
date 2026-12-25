@@ -8,6 +8,7 @@
 // shop menu at the nearest rack with everything the shop sells in the list.
 // The rack event, the item tree layout and the nearby-people list layout come
 // from VISE's sources and notes (MIT, letilav0).
+#include "game_hook.hpp"
 #include "shop_list.hpp"
 #include "store_file.hpp"
 #include <vise.hpp>
@@ -43,7 +44,7 @@ constexpr const char* theirs_words = "CLOTHING"; // after the portrait and "JASO
 constexpr uint64_t item_db_rva = 0x0ABB8E50u;
 
 constexpr uint64_t make_rva = 0x04513E70u, source_rva = 0x03E8E090u, label_rva = 0x045077B0u, ungroup_rva = 0x0450A780u,
-                   submit_rva = 0x04465310u, option_rva = 0x044FBFC0u, visit_rva = 0x044CAFC0u;
+                   submit_rva = 0x04465310u, option_rva = 0x044FBFC0u, visit_rva = 0x044CAFC0u, entries_rva = 0x03E8DA00u;
 // the scripts' data files: read a value, close, unload; and the engine's list of loaded files
 constexpr uint64_t data_get_rva = 0x03CD5240u, data_close_rva = 0x03CD4D80u, data_unload_rva = 0x03CD5070u, data_files_rva = 0x0AAD45A0u;
 // the game's prompt types: records of 0x150 bytes, u32 name first, from +8 the settings; the first is the button
@@ -51,6 +52,7 @@ constexpr uint64_t types_rva = 0x0A9B3EB8u, type_count_rva = 0x0A9B3EC0u;
 constexpr uint32_t button_square = 0xE3BF959Bu; // INPUT_CONTEXT_X
 constexpr uint8_t make_bytes[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0, 0, 0};
 constexpr uint8_t source_bytes[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78};
+constexpr uint8_t entries_bytes[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78};
 constexpr uint8_t option_bytes[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78};
 constexpr uint8_t visit_bytes[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78};
 constexpr uint8_t data_bytes[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78}; // all three
@@ -111,10 +113,10 @@ struct Mode { bool a = false, b = false, d = false, e = false; int32_t c = 0; };
 
 vise::Host g_host(nullptr);
 uint64_t g_base = 0u;
-vise_handle_t g_tick{}, g_sub{}, g_hooks[9]{};
+vise_handle_t g_tick{}, g_sub{}, g_sub_turn{}, g_hooks[10]{};
 MakeFn* o_make = nullptr;
 Handler *o_source = nullptr, *o_label = nullptr, *o_ungroup = nullptr, *o_option = nullptr, *o_visit = nullptr,
-        *o_data_get = nullptr, *o_data_close = nullptr, *o_data_unload = nullptr;
+        *o_data_get = nullptr, *o_data_close = nullptr, *o_data_unload = nullptr, *o_entries = nullptr;
 
 SRWLOCK g_lock = SRWLOCK_INIT; // racks and menu reads
 std::array<Rack, 128> g_racks{};
@@ -136,9 +138,27 @@ std::atomic<uint64_t> g_visit{0u}; // the store type the game reported last, and
 thread_local int32_t t_new_rack = 0; // the rack line this script thread is setting up
 
 clerk::ShopList g_list;
+clerk::GameHooks g_game_hooks;
 // script thread only, from here on
 uint64_t g_opened_ms = 0u, g_scan_ms = 0u, g_copy_ms = 0u;
 uint32_t g_title = 0u; // the label that shows our words while the menu is open
+std::atomic<bool> g_one{false};      // the open menu shows one section, chosen at the clerk
+std::atomic<uint32_t> g_given{0u};   // how many items the menu was given for it
+uint32_t g_one_set = 0u, g_one_section = 0u;
+bool g_one_theirs = false;           // it was opened for the other character
+// The script shows the sections as a list of the game's own (a "picker") and says which one
+// to open. Then the prompt keeps the shop's own words, and the list comes back after a menu.
+std::atomic<bool> g_picker{false};
+// The sections the clerk offers one character, and the one on the prompt now.
+struct Choice {
+    uint32_t set = 0u, rules = 0u;
+    float x = 0.f, y = 0.f;
+    std::size_t known = 0u, files = 0u, count = 0u, at = 0u;
+    uint64_t made = 0u;
+    clerk::ShopList::Sections sections{};
+    std::string list; // for the script: the sections' keys and names
+};
+std::array<Choice, 2> g_choice{}; // Jason's, Lucia's
 bool g_told_menu = false;
 std::string g_last_state;
 std::array<uint32_t, 64> g_told_people{}, g_told_racks{}, g_told_clerks{}, g_told_types{}, g_told_files{};
@@ -293,6 +313,33 @@ void on_option(GameCtx* c)
     t_new_rack = static_cast<int32_t>(id);
 }
 
+// Passes a call on with another section in argument `n`, and puts the argument back.
+void ask_as(GameCtx* c, std::size_t n, uint32_t asked, uint32_t section, Handler* next)
+{
+    const uint64_t as = section, was = asked;
+    const bool swap = section != asked && copy_bytes(&as, c->args + n, sizeof(as));
+    next(c);
+    if (swap)
+        (void)copy_bytes(&was, c->args + n, sizeof(was));
+}
+
+// _ITEMDATABASE_GET_ITEM_SET_ENTRIES(set, section, 0) -> {items, count}: the menu reads its section
+void on_entries(GameCtx* c)
+{
+    if (!g_one.load(std::memory_order_relaxed))
+        return o_entries(c);
+    uint64_t a[2]{};
+    if (!c || c->arg_count < 2 || !copy_bytes(c->args, a, sizeof(a)))
+        return o_entries(c);
+    const auto asked = static_cast<uint32_t>(a[1]);
+    ask_as(c, 1u, asked, g_list.real_section(static_cast<uint32_t>(a[0]), asked), o_entries);
+    uint64_t out[2]{};
+    if (!copy_bytes(c->result, out, sizeof(out)))
+        return;
+    g_last_read.store(GetTickCount64());
+    g_given.store(static_cast<uint32_t>(out[1] & 0xFFFFu));
+}
+
 // _ITEMDATABASE_IS_SOURCE_LIST_ITEM(item, set, rules, section, 0): busy while a menu is built
 void on_source(GameCtx* c)
 {
@@ -301,10 +348,12 @@ void on_source(GameCtx* c)
         return o_source(c);
     uint64_t a[4]{};
     const bool ok = c && c->arg_count >= 4 && copy_bytes(c->args, a, sizeof(a));
-    o_source(c);
+    const auto asked = static_cast<uint32_t>(a[3]);
+    // a rack being set up meanwhile means its own section
+    const uint32_t section = ok && rack == 0 ? g_list.real_section(static_cast<uint32_t>(a[1]), asked) : asked;
+    ask_as(c, 3u, asked, section, o_source);
     if (!ok)
         return;
-    const auto section = static_cast<uint32_t>(a[3]);
     if (g_list.lists(static_cast<uint32_t>(a[1]), section, static_cast<uint32_t>(a[0]))) {
         const uint64_t sold = 1u;
         (void)copy_bytes(&sold, c->result, sizeof(sold));
@@ -593,6 +642,8 @@ struct Store {
     std::array<uint32_t, 128> racks{}, left_out{}; // sections with a rack here, and without
     std::array<uint32_t, 128> codes{};             // the sections in the store's own file
     std::size_t rack_count = 0u, left_count = 0u, code_count = 0u, from_file = 0u;
+    std::size_t seen_count = 0u; // of racks: those the player has been near
+    bool quiet = false;
 };
 
 bool holds(const std::array<uint32_t, 128>& list, std::size_t n, uint32_t v)
@@ -650,7 +701,8 @@ std::size_t add_file_racks(const Rack& here, Store& store)
                 store.codes[store.code_count++] = p.code;
         }
     }
-    say(VISE_LOG_INFO, "clerk_shop: the store's own list (%08X, %08X) has %u racks, %u for the other character only; %u sections for this one", id, kind,
+    if (!store.quiet)
+        say(VISE_LOG_INFO, "clerk_shop: the store's own list (%08X, %08X) has %u racks, %u for the other character only; %u sections for this one", id, kind,
         static_cast<unsigned>(racks), static_cast<unsigned>(others), static_cast<unsigned>(store.code_count));
     return racks;
 }
@@ -687,6 +739,7 @@ void learn_racks()
 
 void load_racks()
 {
+    g_seen.clear();
     char path[MAX_PATH]{};
     HMODULE self = nullptr;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -779,27 +832,89 @@ bool guarded_close(bool* done) noexcept
     }
 }
 
+bool guarded_as(const Rack& r, uint32_t want, clerk::SwapReport* rep) noexcept
+{
+    __try {
+        *rep = g_list.open_as(item_db(), r.set, r.section, want);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+std::size_t guarded_sections(const Rack& r, Store& store, clerk::ShopList::Sells has, clerk::ShopList::Sections& out) noexcept
+{
+    __try {
+        return g_list.sections(item_db(), r.set, r.section, has, &store, out);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
+std::size_t guarded_count(const Rack& r, uint32_t want) noexcept
+{
+    __try {
+        return g_list.count(item_db(), r.set, r.section, want);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
+// ExtendedShops fills every rack with thousands of clothes and leaves its address
+// for other mods here (its docs, "Mod API").
+bool racks_filled_by_other_mod()
+{
+    char value[32]{};
+    return GetEnvironmentVariableA("EXTENDEDSHOPS_API", value, sizeof(value)) != 0u || GetModuleHandleA("ExtendedShops.asi") != nullptr;
+}
+
+// Then the clerk sells one whole section at a time, as the racks do.
+bool one_by_one() { return o_entries && racks_filled_by_other_mod(); }
+
 // A section's key is also the label of its name, which the menu shows on top.
+void untitle()
+{
+    if (g_title == 0u)
+        return;
+    vise::NativeCall nc{};
+    (void)ask(nc, native::words_clear, [](vise::NativeCall& c) { c.push_u32(g_title); });
+    g_title = 0u;
+}
+
 void title(uint32_t section, const char* text)
 {
-    if (g_title != 0u) {
-        vise::NativeCall nc{};
-        (void)ask(nc, native::words_clear, [](vise::NativeCall& c) { c.push_u32(g_title); });
-        g_title = 0u;
-    }
-    if (section == 0u)
-        return;
     vise::NativeCall nc{};
     if (ask(nc, native::words_set, [&](vise::NativeCall& c) { c.push_u32(section); },
             [&](vise::NativeCall& c) { c.push_u64(reinterpret_cast<uint64_t>(text)); }) && (nc.ctx.returns[0] & 0xFFu) != 0u)
         g_title = section;
 }
 
-void put_back(const char* why)
+std::string section_name(uint32_t section);
+
+Choice& choice_of(uint32_t set) { return g_choice[set == set_jason ? 0u : 1u]; }
+
+void turn(Choice& ch, int by)
+{
+    if (ch.count != 0u)
+        ch.at = (ch.at + ch.count + static_cast<std::size_t>(by + static_cast<int>(ch.count))) % ch.count;
+}
+
+void put_back(const char* why, bool done_with = false)
 {
     g_watch_menu.store(false);
     g_copy_ms = 0u;
-    title(0u, "");
+    untitle();
+    if (g_one.exchange(false)) {
+        say(VISE_LOG_INFO, "clerk_shop: section %08X %s: the menu was given %u items (%s)", g_one_section, section_name(g_one_section).c_str(), g_given.load(), why);
+        Choice& ch = choice_of(g_one_set);
+        if (done_with && g_last_read.load() != 0u && ch.set == g_one_set && ch.at < ch.count && ch.sections[ch.at] == g_one_section)
+            turn(ch, 1); // the next one is on the prompt when the player comes back to the clerk
+        if (done_with && g_picker.load()) { // the list of sections comes back, on the next one
+            char msg[48];
+            std::snprintf(msg, sizeof(msg), "{\"who\":%d,\"at\":%u}", g_one_theirs ? 2 : 1, static_cast<unsigned>(ch.set == g_one_set ? ch.at + 1u : 1u));
+            (void)g_host.emit_event("clerk_shop.closed", msg, VISE_EVENT_EMIT_DEFERRED);
+        }
+    }
     if (!g_list.active())
         return;
     bool done = false;
@@ -856,7 +971,7 @@ const char* words(clerk::SwapResult r)
 
 // Prompt words for the other character, made from one of their racks: the game
 // writes "<portrait>JASON'S EYEWEAR", so what stands before "EYEWEAR" is kept.
-std::string name_words(uint32_t set) { return std::string(set == set_jason ? "JASON'S " : "LUCIA'S ") + theirs_words; }
+std::string name_words(uint32_t set, const std::string& what) { return std::string(set == set_jason ? "JASON'S " : "LUCIA'S ") + what; }
 
 std::string section_name(uint32_t section)
 {
@@ -868,7 +983,7 @@ std::string section_name(uint32_t section)
     return named ? name : "";
 }
 
-std::string their_words(const Rack& r)
+std::string their_words(const Rack& r, const std::string& what)
 {
     const std::string whole = r.label;
     const std::string name = section_name(r.section);
@@ -880,9 +995,9 @@ std::string their_words(const Rack& r)
             if (const std::size_t p = lower(whole).rfind(mark); p != std::string::npos)
                 cut = p + mark.size();
     }
-    if (cut != std::string::npos && cut + std::strlen(theirs_words) <= 255u)
-        return whole.substr(0u, cut) + theirs_words;
-    return name_words(r.set);
+    if (cut != std::string::npos && cut + what.size() <= 255u)
+        return whole.substr(0u, cut) + what;
+    return name_words(r.set, what);
 }
 
 bool clothes(uint32_t set) { return set == set_jason || set == set_lucia; }
@@ -927,11 +1042,130 @@ Rack nearest(uint32_t set, const float (&at)[3], float& away, int& in_reach)
     return best;
 }
 
+// The sections this store has racks for, as far as is known.
+void fill_store(const Rack& best, Store& store)
+{
+    for (const Seen& k : g_seen)
+        if (k.set == best.set && k.rules == best.rules && same_place(k, best.x, best.y) && store.rack_count < store.racks.size() &&
+            !holds(store.racks, store.rack_count, k.section))
+            store.racks[store.rack_count++] = k.section;
+    store.seen_count = store.rack_count;
+    if (add_file_racks(best, store) == 0u && !store.quiet) {
+        std::size_t files = 0u;
+        { Lock lock; files = g_files.size(); }
+        say(VISE_LOG_WARN, "clerk_shop: no rack list found for this store (%u stores read); only racks seen so far are used", static_cast<unsigned>(files));
+    }
+}
+
+// Everything the clerk offers here, with the length of each list, and the racks he does not sell from.
+void tell_choice(const Rack& best, const Store& store, const Choice& ch)
+{
+    std::string line = "clerk_shop: the clerk offers " + std::to_string(ch.count) + " sections of " + std::to_string(store.rack_count) + " kinds of racks (" +
+                       (best.set == set_jason ? "Jason" : "Lucia") + "):";
+    const auto add = [&line](const std::string& part) {
+        if (line.size() + part.size() > 230u) { // a log line has an end
+            say(VISE_LOG_INFO, "%s", line.c_str());
+            line = "clerk_shop:  ";
+        }
+        line += part;
+    };
+    for (std::size_t i = 0u; i < ch.count; ++i)
+        add(" " + std::to_string(i + 1u) + " " + section_name(ch.sections[i]) + " " + std::to_string(guarded_count(best, ch.sections[i])) + ",");
+    for (std::size_t i = 0u; i < store.rack_count; ++i)
+        if (!holds(ch.sections, ch.count, store.racks[i])) {
+            char part[32];
+            std::snprintf(part, sizeof(part), " NOT %08X %u,", store.racks[i], static_cast<unsigned>(guarded_count(best, store.racks[i])));
+            add(part);
+        }
+    say(VISE_LOG_INFO, "%s", line.c_str());
+}
+
+std::string hex(const void* data, std::size_t n)
+{
+    std::string out;
+    for (std::size_t i = 0u; i < n; ++i) {
+        char two[3]{};
+        std::snprintf(two, sizeof(two), "%02x", static_cast<const uint8_t*>(data)[i]);
+        out += two;
+    }
+    return out;
+}
+
+// What the clerk offers this character; worked out again when more is known of the store.
+Choice& choices(const Rack& best, uint64_t now)
+{
+    Choice& ch = choice_of(best.set);
+    std::size_t known = 0u, files = 0u;
+    for (const Seen& k : g_seen)
+        known += k.set == best.set && k.rules == best.rules && same_place(k, best.x, best.y);
+    { Lock lock; files = g_files.size(); }
+    const bool same = ch.set == best.set && ch.rules == best.rules && std::fabs(ch.x - best.x) < 40.f && std::fabs(ch.y - best.y) < 40.f;
+    if (g_list.active() || (same && ((ch.known == known && ch.files == files && ch.count != 0u) || now - ch.made < 1000u)))
+        return ch;
+    const uint32_t was = same && ch.count != 0u ? ch.sections[ch.at] : g_picker.load() ? 0u : best.section; // a list starts at its top
+    ch = Choice{};
+    ch.set = best.set;
+    ch.rules = best.rules;
+    ch.x = best.x;
+    ch.y = best.y;
+    ch.known = known;
+    ch.files = files;
+    ch.made = now;
+    Store store{best.set, best.rules};
+    store.quiet = true;
+    fill_store(best, store);
+    const auto has = [](void* user, uint32_t item, uint32_t section) {
+        const auto& s = *static_cast<const Store*>(user);
+        return holds(s.racks, s.seen_count, section) || sells(user, item, section);
+    };
+    ch.count = guarded_sections(best, store, has, ch.sections);
+    std::string keys, names;
+    for (std::size_t i = 0u; i < ch.count; ++i) {
+        if (ch.sections[i] == was)
+            ch.at = i;
+        const std::string name = section_name(ch.sections[i]);
+        keys += (i ? "," : "") + std::to_string(ch.sections[i]);
+        names += std::string(i ? "," : "") + "\"" + hex(name.data(), name.size()) + "\"";
+    }
+    ch.list = "\"keys\":[" + keys + "],\"names\":[" + names + "]";
+    tell_choice(best, store, ch);
+    return ch;
+}
+
+// "HATS 3/25": the section on the prompt.
+std::string choice_words(const Choice& ch, const char* none)
+{
+    if (ch.count == 0u)
+        return none;
+    std::string name = section_name(ch.sections[ch.at]);
+    if (name.empty())
+        name = theirs_words;
+    for (char& c : name)
+        if (c >= 'a' && c <= 'z')
+            c -= 32;
+    return ch.count == 1u ? name : name + " " + std::to_string(ch.at + 1u) + "/" + std::to_string(ch.count);
+}
+
 // payload: [who]; 1 = for the character being played, 2 = for the other one
 void VISE_CALL on_open(void*, vise_str_view_t, vise_str_view_t payload)
 {
     const std::string text(payload.data ? payload.data : "", payload.len);
-    const bool theirs = text.find('2') != std::string::npos;
+    double asked[2]{}; // who, and the section picked from the list (its key; none = the one on the prompt)
+    std::size_t numbers = 0u;
+    for (const char* at = text.c_str(); *at != '\0' && numbers < 2u;) {
+        if ((*at < '0' || *at > '9') && *at != '-') {
+            ++at;
+            continue;
+        }
+        char* end = nullptr;
+        const double v = std::strtod(at, &end); // "2", "2.0" and "4.2e9" alike
+        if (end == at)
+            break;
+        asked[numbers++] = v;
+        at = end;
+    }
+    const bool theirs = asked[0] == 2.0;
+    const uint32_t picked = asked[1] >= 1.0 && asked[1] <= 4294967295.0 ? static_cast<uint32_t>(asked[1]) : 0u;
     put_back("a new request");
     const Person me = player();
     float at[3]{};
@@ -949,23 +1183,34 @@ void VISE_CALL on_open(void*, vise_str_view_t, vise_str_view_t payload)
     }
     learn_racks();
     Store store{best.set, best.rules};
-    for (const Seen& k : g_seen)
-        if (k.set == best.set && k.rules == best.rules && same_place(k, best.x, best.y) && store.rack_count < store.racks.size() &&
-            !holds(store.racks, store.rack_count, k.section))
-            store.racks[store.rack_count++] = k.section;
-    if (add_file_racks(best, store) == 0u) {
-        std::size_t files = 0u;
-        { Lock lock; files = g_files.size(); }
-        say(VISE_LOG_WARN, "clerk_shop: no rack list found for this store (%u stores read); only racks seen so far are used", static_cast<unsigned>(files));
-    }
+    fill_store(best, store);
     const Slow slow("gathering the items");
     clerk::SwapReport rep{};
-    if (!guarded_open(best, store, &rep)) {
+    const bool single = one_by_one();
+    if (single) {
+        Choice& ch = choices(best, GetTickCount64());
+        for (std::size_t i = 0u; i < ch.count; ++i)
+            if (ch.sections[i] == picked)
+                ch.at = i; // picked from the list
+        g_one_set = best.set;
+        g_one_theirs = theirs;
+        g_one_section = ch.count != 0u ? ch.sections[ch.at] : best.section;
+        if (!guarded_as(best, g_one_section, &rep)) {
+            put_back("a fault");
+            g_one_section = best.section;
+            say(VISE_LOG_WARN, "clerk_shop: fault while changing the section; opening the nearest rack only");
+        }
+        say(VISE_LOG_INFO, "clerk_shop: section %08X %s, %u of %u, at rack %08X of menu %08X: %s", g_one_section, section_name(g_one_section).c_str(),
+            static_cast<unsigned>(ch.at + 1u), static_cast<unsigned>(ch.count), best.section, best.set,
+            g_one_section == best.section ? "its own" : words(rep.result));
+    } else if (!guarded_open(best, store, &rep)) {
         put_back("a fault");
         say(VISE_LOG_WARN, "clerk_shop: fault while gathering the items; opening the nearest rack only");
     } else {
         say(VISE_LOG_INFO, "clerk_shop: rack %08X of menu %08X: %s, %u items from %u of %u sections (%u its own)", best.section, best.set,
             words(rep.result), rep.items, rep.sections, rep.leaves, rep.own);
+        if (rep.cut != 0u)
+            say(VISE_LOG_INFO, "clerk_shop: too many items for the game to load at once; %u section(s) show their first ones, the rest is at the racks", rep.cut);
         std::string left;
         for (std::size_t i = 0u; i < store.left_count; ++i) {
             char one[12];
@@ -980,12 +1225,11 @@ void VISE_CALL on_open(void*, vise_str_view_t, vise_str_view_t payload)
             static_cast<unsigned>(store.rack_count), static_cast<unsigned>(store.from_file),
             left.empty() ? "none" : left.c_str());
     }
-    {
-        Lock lock;
-        g_read_count = 0u;
-    }
+    { Lock lock; g_read_count = 0u; }
     if (rep.result == clerk::SwapResult::ok)
-        title(best.section, best.set == set_jason ? "JASON'S CLOTHING" : "LUCIA'S CLOTHING");
+        title(best.section, single ? section_name(g_one_section).c_str() : best.set == set_jason ? "JASON'S CLOTHING" : "LUCIA'S CLOTHING");
+    g_given.store(0u);
+    g_one.store(single);
     g_opened_ms = GetTickCount64();
     g_last_read.store(0u);
     g_told_menu = false;
@@ -996,18 +1240,22 @@ void VISE_CALL on_open(void*, vise_str_view_t, vise_str_view_t payload)
         return reply("\"refused\"");
     }
     say(VISE_LOG_INFO, "clerk_shop: asked the rack %.1f m away to open (%d in reach), for %s", best_d, in_reach, theirs ? "the other character" : "the played one");
-    reply(rep.result == clerk::SwapResult::ok ? "\"opening\"" : "\"opening one section\"");
+    reply(rep.result == clerk::SwapResult::ok || single ? "\"opening\"" : "\"opening one section\"");
 }
 
-std::string hex(const void* data, std::size_t n)
+// payload: [1] or [-1]; the clerk's prompt goes to the next section or the one before
+void VISE_CALL on_turn(void*, vise_str_view_t, vise_str_view_t payload)
 {
-    std::string out;
-    for (std::size_t i = 0u; i < n; ++i) {
-        char two[3]{};
-        std::snprintf(two, sizeof(two), "%02x", static_cast<const uint8_t*>(data)[i]);
-        out += two;
+    const std::string text(payload.data ? payload.data : "", payload.len);
+    for (Choice& ch : g_choice)
+        turn(ch, text.find('-') != std::string::npos ? -1 : 1);
+    g_scan_ms = 0u; // show it at once
+    static int told = 0;
+    if (told < 40) {
+        ++told;
+        say(VISE_LOG_INFO, "clerk_shop: section changed by the player (%s): Jason %u, Lucia %u", text.c_str(), static_cast<unsigned>(g_choice[0].at + 1u),
+            static_cast<unsigned>(g_choice[1].at + 1u));
     }
-    return out;
 }
 
 void VISE_CALL on_tick(void*, double)
@@ -1023,8 +1271,8 @@ void VISE_CALL on_tick(void*, double)
             if (n == 0u)
                 reply("\"no menu\"");
         }
-        if (now - (std::max)(last, g_opened_ms) > (last ? 30000u : 60000u))
-            put_back(last ? "menu finished" : "no menu was seen");
+        if (now - (std::max)({last, g_opened_ms, g_copy_ms}) > (last ? 30000u : 60000u))
+            put_back(last ? "menu finished" : "no menu was seen", last != 0u);
     }
     if (now - g_scan_ms < (g_in_shop ? 200u : 500u))
         return;
@@ -1072,15 +1320,17 @@ void VISE_CALL on_tick(void*, double)
         const Slow slow("working out the prompt");
         if (scene.copy) {
             g_copy_ms = now;
-        } else if (g_watch_menu.load() && g_copy_ms != 0u && now - g_copy_ms > 1200u) {
-            put_back("menu closed");
+        } else if (g_watch_menu.load() && g_copy_ms != 0u && now - g_copy_ms > (g_one.load() ? 600u : 1200u)) {
+            put_back("menu closed", true);
         }
         learn_racks();
         float d = 0.f;
         int own = 0, their = 0;
-        (void)nearest(mine, at, d, own);
+        const Rack mine_here = nearest(mine, at, d, own);
         const Rack rack = mine != 0u ? nearest(other_set(mine), at, d, their) : Rack{};
-        const Person clerk = scene.copy || own + their == 0 || !served(at) ? Person{} : scene.clerk; // no prompt while a menu is open
+        // Just closed: no prompt until the next section is on it, or a quick press opens the same one again.
+        const bool closing = g_one.load() && g_copy_ms != 0u;
+        const Person clerk = scene.copy || closing || own + their == 0 || !served(at) ? Person{} : scene.clerk; // no prompt while a menu is open
         std::string lines;
         const auto line = [&lines](int who, const std::string& text, uint32_t type, bool on) {
             lines += std::string(lines.empty() ? "" : ",") + "{\"who\":" + std::to_string(who) + ",\"text\":\"" + hex(text.data(), text.size()) +
@@ -1089,20 +1339,47 @@ void VISE_CALL on_tick(void*, double)
         float spot[3]{};
         Mode mode{};
         bool both = false;
+        std::size_t pages = 0u;
+        std::string lists;
+        const bool picker = g_picker.load();
         if (clerk.valid() && where_is(clerk, spot)) {
+            std::string my_what = theirs_words, alone_what = own_words, their_what = theirs_words;
+            if (one_by_one()) {
+                const auto list_of = [](const Choice& ch) { return "{\"at\":" + std::to_string(ch.at + 1u) + "," + ch.list + "}"; };
+                if (own > 0) {
+                    const Choice& ch = choices(mine_here, now);
+                    if (picker && ch.count > 1u) {
+                        lists += ",\"s1\":" + list_of(ch);
+                    } else {
+                        my_what = choice_words(ch, theirs_words);
+                        alone_what = choice_words(ch, own_words);
+                    }
+                    pages = ch.count;
+                }
+                if (their > 0) {
+                    const Choice& ch = choices(rack, now);
+                    if (picker && ch.count > 1u)
+                        lists += ",\"s2\":" + list_of(ch);
+                    else
+                        their_what = choice_words(ch, theirs_words);
+                    pages = (std::max)(pages, ch.count);
+                }
+            }
             spot[2] += 0.35f;
             const uint32_t square = own > 0 && their > 0 && scene.partner ? second_type() : 0u;
             both = square != 0u;
             if (both && mine == set_jason) { // Jason on Triangle, Lucia on Square, whoever is played
-                line(1, name_words(mine), rack_browse, true);
-                line(2, their_words(rack), square, true);
+                line(1, name_words(mine, my_what), rack_browse, true);
+                line(2, their_words(rack, their_what), square, true);
             } else if (both) {
-                line(2, their_words(rack), rack_browse, true);
-                line(1, name_words(mine), square, true);
+                line(2, their_words(rack, their_what), rack_browse, true);
+                line(1, name_words(mine, my_what), square, true);
             } else if (own > 0) {
-                line(1, own_words, rack_browse, true);
+                line(1, alone_what, rack_browse, true);
+                if (const uint32_t next = pages > 1u && !picker ? second_type() : 0u; next != 0u) // Square is free then
+                    line(3, "NEXT SECTION", next, true);
             } else { // nothing here for the played one: as at the racks, grey until the other one comes
-                line(2, their_words(rack), rack_browse, scene.partner);
+                line(2, their_words(rack, their_what), rack_browse, scene.partner);
             }
             Lock lock;
             mode = g_mode;
@@ -1116,7 +1393,7 @@ void VISE_CALL on_tick(void*, double)
         std::snprintf(where, sizeof(where), "\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,\"a\":%s,\"b\":%s,\"c\":%d,\"d\":%s,\"e\":%s", spot[0], spot[1], spot[2],
                       yn(mode.a), yn(mode.b), mode.c, yn(mode.d), yn(mode.e));
         json = "{\"racks\":" + std::to_string(racks) + ",\"clerk\":\"" + (lines.empty() ? "" : hex(&clerk, sizeof(clerk))) + "\"," + where +
-               ",\"lines\":[" + lines + "]}";
+               ",\"pages\":" + std::to_string(pages) + lists + ",\"lines\":[" + lines + "]}";
         if (!lines.empty() && first_time(g_told_clerks, model_of(clerk) ^ (both ? 1u : 0u)))
             say(VISE_LOG_INFO, "clerk_shop: clerk is person %08X, %d rack(s) of the played one, %d of the other (here: %s), lines for: %s",
                 model_of(clerk), own, their, scene.partner ? "yes" : "no", both ? "both" : own > 0 ? "the played one" : "the other");
@@ -1129,7 +1406,18 @@ void VISE_CALL on_tick(void*, double)
 
 // the script asks for the current state when it (re)loads
 void VISE_CALL on_hello(void*, vise_str_view_t, vise_str_view_t) { g_last_state.clear(); }
-vise_handle_t g_sub_hello{};
+vise_handle_t g_sub_hello{}, g_sub_picker{};
+
+// payload: [1] the script shows the sections as a list, [0] it cannot: then the prompt chooses them
+void VISE_CALL on_picker(void*, vise_str_view_t, vise_str_view_t payload)
+{
+    const std::string text(payload.data ? payload.data : "", payload.len);
+    const bool on = text.find('1') != std::string::npos;
+    if (g_picker.exchange(on) != on)
+        say(VISE_LOG_INFO, "clerk_shop: the sections are chosen %s", on ? "from a list at the clerk" : "on the clerk's prompt");
+    g_last_state.clear();
+    g_scan_ms = 0u;
+}
 
 } // namespace
 
@@ -1147,34 +1435,43 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (const auto st = api.target_image(&image); st != VISE_OK)
         return st;
     if (submit_rva + sizeof(submit_bytes) > image.image_size ||
-        std::memcmp(reinterpret_cast<const void*>(image.base_address + submit_rva), submit_bytes, sizeof(submit_bytes)) != 0)
+        !clerk::GameHooks::known(reinterpret_cast<const uint8_t*>(image.base_address + submit_rva), submit_bytes))
         return VISE_ERR_NOT_FOUND; // another game build
-    if (const auto st = vise::fill_info(info, "clerk-shop", "0.7.2", "Clerk Shop contributors"); st != VISE_OK)
+    if (const auto st = vise::fill_info(info, "clerk-shop", "0.7.3", "Clerk Shop contributors"); st != VISE_OK)
         return st;
     g_base = image.base_address;
     g_host = api;
-    vise_status_t st = api.register_hook(ungroup_rva, &on_ungroup, &o_ungroup, &g_hooks[0], ungroup_bytes);
-    if (st == VISE_OK) st = api.register_hook(label_rva, &on_label, &o_label, &g_hooks[1], label_bytes);
-    if (st == VISE_OK) st = api.register_hook(source_rva, &on_source, &o_source, &g_hooks[2], source_bytes);
-    if (st == VISE_OK) st = api.register_hook(make_rva, &on_make, &o_make, &g_hooks[3], make_bytes);
-    if (st == VISE_OK) st = api.register_hook(option_rva, &on_option, &o_option, &g_hooks[4], option_bytes);
-    if (st == VISE_OK) st = api.register_hook(visit_rva, &on_visit, &o_visit, &g_hooks[5], visit_bytes);
+    vise_status_t st = g_game_hooks.add(api, g_base, ungroup_rva, &on_ungroup, &o_ungroup, &g_hooks[0], ungroup_bytes);
+    if (st == VISE_OK) st = g_game_hooks.add(api, g_base, label_rva, &on_label, &o_label, &g_hooks[1], label_bytes);
+    if (st == VISE_OK) st = g_game_hooks.add(api, g_base, source_rva, &on_source, &o_source, &g_hooks[2], source_bytes);
+    if (st == VISE_OK) st = g_game_hooks.add(api, g_base, make_rva, &on_make, &o_make, &g_hooks[3], make_bytes);
+    if (st == VISE_OK) st = g_game_hooks.add(api, g_base, option_rva, &on_option, &o_option, &g_hooks[4], option_bytes);
+    if (st == VISE_OK) st = g_game_hooks.add(api, g_base, visit_rva, &on_visit, &o_visit, &g_hooks[5], visit_bytes);
     if (st == VISE_OK) st = api.subscribe_event("clerk_shop.open", on_open, nullptr, &g_sub);
+    if (st == VISE_OK) st = api.subscribe_event("clerk_shop.turn", on_turn, nullptr, &g_sub_turn);
     if (st == VISE_OK) st = api.subscribe_event("clerk_shop.hello", on_hello, nullptr, &g_sub_hello);
+    if (st == VISE_OK) st = api.subscribe_event("clerk_shop.picker", on_picker, nullptr, &g_sub_picker);
     if (st == VISE_OK) st = api.register_tick(on_tick, nullptr, &g_tick);
     if (st != VISE_OK) {
         say(VISE_LOG_WARN, "clerk_shop: could not start (status %d)", static_cast<int>(st));
         g_host = vise::Host(nullptr);
+        g_game_hooks.release();
         return st; // VISE takes back whatever was registered
     }
     // without these the mod still works, with the racks the player has been near
-    vise_status_t lists = api.register_hook(data_get_rva, &on_data_get, &o_data_get, &g_hooks[6], data_bytes);
-    if (lists == VISE_OK) lists = api.register_hook(data_close_rva, &on_data_close, &o_data_close, &g_hooks[7], data_bytes);
-    if (lists == VISE_OK) lists = api.register_hook(data_unload_rva, &on_data_unload, &o_data_unload, &g_hooks[8], data_bytes);
+    vise_status_t lists = g_game_hooks.add(api, g_base, data_get_rva, &on_data_get, &o_data_get, &g_hooks[6], data_bytes);
+    if (lists == VISE_OK) lists = g_game_hooks.add(api, g_base, data_close_rva, &on_data_close, &o_data_close, &g_hooks[7], data_bytes);
+    if (lists == VISE_OK) lists = g_game_hooks.add(api, g_base, data_unload_rva, &on_data_unload, &o_data_unload, &g_hooks[8], data_bytes);
     if (lists != VISE_OK)
         say(VISE_LOG_WARN, "clerk_shop: cannot read the stores' own rack lists (status %d)", static_cast<int>(lists));
+    if (g_game_hooks.add(api, g_base, entries_rva, &on_entries, &o_entries, &g_hooks[9], entries_bytes) != VISE_OK) {
+        o_entries = nullptr;
+        say(VISE_LOG_WARN, "clerk_shop: next to a mod that fills the racks, the clerk shows a part of each section only");
+    }
+    if (g_game_hooks.shared() != 0u)
+        say(VISE_LOG_INFO, "clerk_shop: another mod already uses %u of the game functions; working together with it", g_game_hooks.shared());
     load_racks();
-    say(VISE_LOG_INFO, "clerk_shop 0.7.2 ready, %u racks remembered", static_cast<unsigned>(g_seen.size()));
+    say(VISE_LOG_INFO, "clerk_shop 0.7.3 ready, %u racks remembered", static_cast<unsigned>(g_seen.size()));
     return VISE_OK;
 }
 
@@ -1183,8 +1480,11 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     if (g_host.get() != host)
         return;
     put_back("shutdown");
+    g_game_hooks.release();
     (void)g_host.unregister_tick(g_tick);
     (void)g_host.unsubscribe_event(g_sub);
+    (void)g_host.unsubscribe_event(g_sub_turn);
     (void)g_host.unsubscribe_event(g_sub_hello);
+    (void)g_host.unsubscribe_event(g_sub_picker);
     g_host = vise::Host(nullptr);
 }
